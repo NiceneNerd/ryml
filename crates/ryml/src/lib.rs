@@ -7,9 +7,11 @@
 //!
 //! ## Status
 //!
-//! Phase 0 of the porting plan: the workspace, feature tiers, CI, gate command
-//! and differential-oracle scaffolding are in place. The parser, tree, emitter
-//! and resolver land in later phases; see `PROGRESS.md` at the repository root.
+//! Phase 1 of the porting plan (in progress): the data model (`NodeId`,
+//! `Span`, `NodeType`, `Scalar`, `Node`), the storage seams with growable and
+//! fixed backends, the tree core (free list, hierarchy, arena) and span
+//! resolution are in place. Filters, the parser, the emitter and the resolver
+//! land in later phases; see `PROGRESS.md` at the repository root.
 //!
 //! ## Build tiers
 //!
@@ -43,6 +45,30 @@ extern crate alloc;
 
 #[cfg(feature = "std")]
 extern crate std;
+
+// Unit tests use std containers (property tests, sets) even in the no-alloc
+// tier: the test harness links std regardless of the crate's features.
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
+
+mod error;
+mod id;
+mod node;
+mod node_type;
+mod scalar;
+mod span;
+mod store;
+mod tree;
+
+pub use crate::error::{CapacityError, Resource};
+pub use crate::id::NodeId;
+pub use crate::node::Node;
+pub use crate::node_type::NodeType;
+pub use crate::scalar::Scalar;
+pub use crate::span::{Origin, Span};
+pub use crate::tree::FixedTree;
+#[cfg(feature = "alloc")]
+pub use crate::tree::Tree;
 
 /// The C++ baseline this port targets: rapidyaml 0.16.0 at the pinned oracle
 /// commit (the `ext/rapidyaml` submodule). Recorded here so the pin travels with

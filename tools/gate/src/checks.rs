@@ -53,6 +53,13 @@ pub fn phase0() -> Res<()> {
     Ok(())
 }
 
+/// The Phase 1 gate. Storage, tree, span and capacity-sweep checks run inside
+/// `cargo test`; the oracle filter differential and the microbenchmark checks
+/// join when those slices land (plan Phase 1, slices 5-7).
+pub fn phase1() -> Res<()> {
+    phase0()
+}
+
 fn check_fmt() -> Res<()> {
     run(cargo(), &["fmt", "--all", "--", "--check"], &[])?;
     Ok(())

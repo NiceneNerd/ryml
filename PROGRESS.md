@@ -26,9 +26,9 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 0 — Freeze the contract: COMPLETE** (2026-11-24) |
-| Last passing gate | `cargo run -p gate -- phase-0` — fmt, clippy and tests across `std` / `alloc` / no-alloc tiers, docs with `-D warnings`, empty `--no-default-features` dep graph, `forbid(unsafe_code)`, oracle pin, package readiness, smell scan (22 files clean) |
-| Next phase | Phase 1 — storage model and filters (safe-Rust spike) |
+| Phase | **Phase 1 — storage model and filters: S1-S4 landed** (2026-11-24) |
+| Last passing gate | `cargo run -p gate -- phase-1` — fmt, clippy and tests across `std` / `alloc` / no-alloc tiers, docs with `-D warnings`, empty dep graph, `forbid(unsafe_code)`, oracle pin, package readiness, smell scan (33 files clean), commit message |
+| Next | Phase 1 slices 5-7: filters + oracle `filter` differential, in-place filter processors, microbenchmarks + `gate phase-1` wiring of the differential |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -36,20 +36,36 @@ unpublishing of the old crate.
 
 ## What exists now
 
-- `crates/ryml` — crate skeleton: `#![forbid(unsafe_code)]`, `#![no_std]`,
-  tiers `std` / `alloc` / none, lints (`unwrap_used`, `expect_used`, `panic`,
-  `todo`, `unimplemented`, `missing_docs`), `BASELINE` pin constant.
-- `tools/gate` — the per-phase gate command.
+- `crates/ryml` — the core crate. Phase 1 modules landed: `NodeId`
+  (`u32::MAX` = NONE), `Span`/`Origin` (12-byte spans, offsets not pointers),
+  `NodeType` (bits verbatim from `node_type.hpp`, typed facade),
+  `Scalar`, `Node` (96 bytes), `NodeStore`/`ByteStore` traits with
+  `Vec` backends (T1/T2) and fixed-slice backends (T3), `TreeCore`
+  (free list, hierarchy, arena — ports of `tree.cpp` claim/release/
+  `_set_hierarchy`/`_grow_arena`), public `Tree` (owned-source mode) and
+  `FixedTree<'a>`, and the §8.4 capacity sweep
+  (`tests/capacity_sweep.rs`). `#![forbid(unsafe_code)]`, `#![no_std]`,
+  tiers `std` / `alloc` / none, lints denying
+  `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`missing_docs`,
+  `BASELINE` pin constant. Constructors are fallible
+  (`Result<_, CapacityError>`) in every tier.
+- `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `scan`,
+  `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
-  Phase 0 smoke: `oracle-cpp emit <file.yaml>` (parse + re-emit).
+  Phase 0 smoke: `oracle-cpp emit <file.yaml>` (parse + re-emit). The
+  `filter`/`nodetype`/`events` modes arrive with Phase 1 slices 5-7 and
+  Phase 2.
 - `benches/corpus`, `benches/results` — vendored benchmark corpus and recorded
-  C++ baselines. The Rust harness lands in Phase 7.
-- `fuzz/` — nightly toolchain pin; `cargo-fuzz` targets land in Phase 6.
+  C++ baselines (parse only; the C++ emit baseline is generated in Phase 7).
+  Microbenchmarks (T1 vs T3) are Phase 1 slices 7.
+- `fuzz/` — dated nightly pin (`nightly-2026-11-01`); `cargo-fuzz` targets
+  land in Phase 6.
 - `fixtures/yaml-test-suite` — vendored test-suite snapshot
   (`data-2022-01-17`, 353 cases).
 - `docs/` — compatibility contract (behaviour matrix), porting inventory,
   performance gates.
-- `.github/workflows/ci.yml` — feature matrix, MSRV 1.85, oracle build.
+- `.github/workflows/ci.yml` — feature matrix, MSRV 1.85, oracle job (also
+  runs the full phase gate; the matrix builds without the submodule).
 
 ## Decisions (all closed — plan §15)
 
@@ -86,6 +102,19 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 
 ## Log
 
+- 2026-11-24 — Phase 1 slices S1-S4 landed. Data model (`NodeId`, 12-byte
+  `Span`/`Origin`, `NodeType` verbatim bits + parity table test, `Scalar`,
+  96-byte `Node`), storage traits with `Vec` and fixed backends, `TreeCore`
+  free-list/hierarchy/arena ports, `Tree`/`FixedTree`, span resolution with
+  owned-source mode, and the capacity sweep (6 x 33 boundary combinations,
+  exact required-capacity attribution). Property tests: hierarchy and free
+  list invariants over 2 000 interleaved ops per backend, span stability
+  across 400 arena growth rounds. All constructors fallible
+  (`CapacityError`), no `unwrap`/`panic` in library code. One layout
+  surprise: `Option<Span>` is 12 bytes (discriminant in `Span`'s padding),
+  so `Node` is 96 bytes exactly as the plan estimated. Scanner fix:
+  numeric literals are no longer misread as identifiers. 33 unit tests +
+  capacity sweep green in all three tiers; `gate phase-1` green.
 - 2026-11-24 — Phase 0 remediation after review. F1: full phase gate moved to
   the CI `oracle` job (its pin check needs the submodule; the feature matrix
   intentionally builds without it). F2: commit-message check now scans the

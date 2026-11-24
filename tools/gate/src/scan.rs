@@ -92,7 +92,9 @@ fn is_emoji(ch: char) -> bool {
     EMOJI_RANGES.iter().any(|(lo, hi)| c >= *lo && c <= *hi)
 }
 
-/// Split a line into identifier-ish tokens.
+/// Split a line into identifier-ish tokens. Tokens that begin with a digit
+/// are numeric literals (`0xC0FFEE`, `1_000_000`), not names, and are kept:
+/// the caller decides what to do with them.
 fn identifiers(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -174,6 +176,10 @@ pub fn scan_text(name: &str, text: &str, is_source: bool) -> Vec<String> {
             }
         }
         for ident in identifiers(line) {
+            // Numeric literals are not names.
+            if ident.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
             if too_verbose(&ident) {
                 out.push(format!("{name}:{n}: over-verbose identifier: {ident}"));
             }
