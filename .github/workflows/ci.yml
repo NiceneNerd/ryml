@@ -29,9 +29,8 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps ${{ matrix.features }}
       - name: gate scan (AI-code smells)
         run: cargo run -p gate -- scan
-      - name: phase gate
-        if: ${{ matrix.features == '' }}
-        run: cargo run -p gate -- phase-0
+      # The full phase gate runs in the oracle job: its pin check needs the
+      # submodule, which this job deliberately does not check out.
 
   msrv:
     runs-on: ubuntu-latest
@@ -59,3 +58,5 @@ jobs:
         run: cmake --build build-oracle -j
       - name: smoke run
         run: ./build-oracle/oracle-cpp emit benches/corpus/scalar_plain_singleline.yml
+      - name: full phase gate (needs the submodule for the pin check)
+        run: cargo run -p gate -- phase-0

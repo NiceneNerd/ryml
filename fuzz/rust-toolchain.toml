@@ -1,2 +1,4 @@
 [toolchain]
-channel = "nightly"
+# Dated pin: an unpinned `nightly` drifts under the fuzz targets. Bump
+# deliberately when the fuzz targets land (Phase 6).
+channel = "nightly-2026-11-01"

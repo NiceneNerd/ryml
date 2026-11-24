@@ -15,7 +15,12 @@ use std::fs;
 use std::path::Path;
 
 /// Extensions that get the full source-file check set.
-const SOURCE_EXTS: [&str; 9] = ["rs", "toml", "yml", "yaml", "cpp", "hpp", "h", "py", "sh"];
+const SOURCE_EXTS: [&str; 10] = [
+    "rs", "toml", "yml", "yaml", "cpp", "hpp", "h", "py", "sh", "cmake",
+];
+
+/// Extension-less build files that get the full source-file check set.
+const SOURCE_BASENAMES: [&str; 3] = ["CMakeLists.txt", "Makefile", "Dockerfile"];
 
 /// Extensions that get the emoji-only check (docs and data).
 const DOC_EXTS: [&str; 2] = ["md", "txt"];
@@ -199,7 +204,11 @@ pub fn scan_files() -> Res<()> {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let is_source = SOURCE_EXTS.contains(&ext);
+        let basename = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_source = SOURCE_EXTS.contains(&ext) || SOURCE_BASENAMES.contains(&basename);
         if !is_source && !DOC_EXTS.contains(&ext) {
             continue;
         }

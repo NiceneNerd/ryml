@@ -13,11 +13,11 @@
 //!
 //! ## Build tiers
 //!
-//! | Tier  | features                    | allocation                  |
-//! |-------|-----------------------------|-----------------------------|
-//! | `std` | `default`                   | yes                         |
-//! | alloc | `alloc` (no `std`)          | yes, caller-supplied        |
-//! | none  | `--no-default-features`     | none, caller-provided bytes |
+//! | Tier  | features                    | allocation                      |
+//! |-------|-----------------------------|---------------------------------|
+//! | `std` | `default`                   | yes (global allocator)          |
+//! | alloc | `alloc` (no `std`)          | yes (global allocator)          |
+//! | none  | `--no-default-features`     | none; caller-provided buffers   |
 //!
 //! The crate is unconditionally `#![no_std]`; the `std` feature only adds the
 //! `std`-dependent conveniences on top of `alloc`.

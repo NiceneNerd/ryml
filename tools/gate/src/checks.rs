@@ -17,8 +17,8 @@ const FEATURE_COMBOS: [&[&str]; 3] = [
     &["--no-default-features", "--features", "alloc"],
 ];
 
-/// First-party crate roots that must carry `#![forbid(unsafe_code)]` (D3).
-const CRATE_ROOTS: [&str; 2] = ["crates/ryml/src/lib.rs", "tools/gate/src/main.rs"];
+/// Directories whose immediate children may be first-party crates.
+const CRATE_GROUPS: [&str; 2] = ["crates", "tools"];
 
 fn step(name: &str) {
     println!("gate: {name}");
@@ -122,15 +122,40 @@ fn check_deps_empty() -> Res<()> {
     Ok(())
 }
 
-/// Every first-party crate root carries `#![forbid(unsafe_code)]` (D3).
+/// Every first-party crate root carries `#![forbid(unsafe_code)]` (D3). Crate
+/// roots are discovered from the directory layout, so a crate added later
+/// cannot silently escape the check.
 pub fn check_unsafe() -> Res<()> {
     let root = repo_root()?;
-    for rel in CRATE_ROOTS {
-        let path = root.join(rel);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for group in CRATE_GROUPS {
+        let Ok(entries) = fs::read_dir(root.join(group)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() || !dir.join("Cargo.toml").is_file() {
+                continue;
+            }
+            for candidate in ["src/lib.rs", "src/main.rs"] {
+                let file = dir.join(candidate);
+                if file.is_file() {
+                    roots.push(file);
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err("no first-party crate roots discovered".to_string());
+    }
+    for path in roots {
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if !text.contains("#![forbid(unsafe_code)]") {
-            return Err(format!("{rel} is missing #![forbid(unsafe_code)]"));
+            return Err(format!(
+                "{} is missing #![forbid(unsafe_code)]",
+                path.display()
+            ));
         }
     }
     Ok(())
@@ -201,15 +226,16 @@ pub fn check_package() -> Res<()> {
     Ok(())
 }
 
-/// The last commit message must be clean of emoji and chat preamble.
+/// The last commit message (subject and body) must be clean of emoji and
+/// chat preamble.
 fn check_last_commit() -> Res<()> {
     if run("git", &["rev-parse", "--verify", "HEAD"], &[]).is_err() {
         println!("gate: no commits yet, skipping commit-message check");
         return Ok(());
     }
-    let subject = run("git", &["log", "-1", "--format=%s"], &[])?;
-    let subject = subject.trim_end();
-    let findings = scan::scan_text("<commit-message>", subject, true);
+    let message = run("git", &["log", "-1", "--format=%B"], &[])?;
+    let message = message.trim_end();
+    let findings = scan::scan_text("<commit-message>", message, true);
     if findings.is_empty() {
         Ok(())
     } else {

@@ -86,6 +86,18 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 
 ## Log
 
+- 2026-11-24 — Phase 0 remediation after review. F1: full phase gate moved to
+  the CI `oracle` job (its pin check needs the submodule; the feature matrix
+  intentionally builds without it). F2: commit-message check now scans the
+  whole message (`%B`), not just the subject. F3: scanner covers
+  `CMakeLists.txt`/`Makefile`/`Dockerfile` and `*.cmake`. F4:
+  `forbid(unsafe_code)` check discovers crate roots from the directory layout
+  instead of a hardcoded list. Nits: alloc-tier doc wording (global
+  allocator), dated nightly pin `nightly-2026-11-01` for `fuzz/`, emit
+  baseline note in `benches/README.md` (upstream records parse only; Phase 7
+  generates the C++ emit baseline). Plan updated: Phase 1 slices S1-S7,
+  CI gate placement, measured `Node` layout (120 bytes initial; packing is
+  Phase 7). Gate re-run green.
 - 2026-11-24 — Phase 0 gate passes. Repo skeleton, submodule pin `9eb7ceb2`,
   gate command, ledger, `AI_GUIDELINES.md`, CI matrix (feature tiers + MSRV
   1.85 + oracle build), vendored test suite (`data-2022-01-17`, 353 cases)
