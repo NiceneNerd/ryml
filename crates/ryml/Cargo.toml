@@ -1,0 +1,33 @@
+[package]
+name = "ryml"
+version = "0.4.0"
+description = "Native Rust port of rapidyaml (ryml): zero-copy YAML/JSON parser, tree, emitter and reference resolver. no_std capable, forbid(unsafe_code)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords = ["yaml", "json", "parser", "no-std", "rapidyaml"]
+categories = ["parser-implementations", "no-std", "encoding"]
+# repository/homepage are added by the maintainer at release time (D19).
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc"]
+
+# The no-default-features dependency graph must stay empty (gate checks this
+# with `cargo tree -p ryml --no-default-features`).
+[dependencies]
+
+[lints.rust]
+missing_docs = "deny"
+
+# Library code may not unwrap/expect/panic/todo (decision D17, AI_GUIDELINES.md).
+# Test and benchmark targets opt back in with a file-level allow, because the
+# test harness is the one place where a panic is the correct failure mode.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

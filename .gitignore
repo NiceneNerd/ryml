@@ -1,0 +1,20 @@
+# Rust
+/target
+**/target
+
+# CMake (oracle-cpp, C++ baselines)
+/build
+/build-*
+[Cc]make.log
+CMakeCache.txt
+CMakeFiles/
+
+# cargo-fuzz (lands in Phase 6)
+fuzz/artifacts
+fuzz/corpus
+fuzz/target
+
+# editor/OS noise
+*.orig
+*.swp
+.DS_Store

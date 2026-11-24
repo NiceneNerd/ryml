@@ -1,0 +1,26 @@
+# Workspace root for the native Rust port of rapidyaml (ryml).
+#
+# Members:
+#   crates/ryml  — the published core crate (parser, tree, emitter, resolver)
+#   tools/gate   — the per-phase gate command (`cargo run -p gate -- phase-N`)
+#
+# tools/oracle-cpp is a CMake project, not a cargo member: it builds the C++
+# oracle from the ext/rapidyaml submodule. No Rust crate may depend on that
+# submodule (see docs/ and PROGRESS.md).
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/ryml",
+    "tools/gate",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+# NOTE (release policy, D19): `repository`/`homepage` are intentionally left
+# unset because this repository has no remote yet. The maintainer adds the
+# remote and these fields when the repository is created; the agent never
+# creates remotes, pushes, tags or publishes.

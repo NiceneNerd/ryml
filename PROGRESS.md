@@ -1,0 +1,94 @@
+# PROGRESS — ryml Rust port ledger
+
+Read this first in every session. It records where the port stands; the full
+plan is `ryml-rust-port.md` (kept with the planning documents), and the
+in-repo rules the agent must follow are `AI_GUIDELINES.md`.
+
+## Identity
+
+- Core crate: `ryml` v0.4.0 (supersedes the 0.3.x FFI-bindings crate of the same
+  name; `^0.3` dependents are unaffected). Edition 2024, MSRV 1.85.
+- C++ oracle: `ext/rapidyaml` submodule pinned at
+  `9eb7ceb2af8211207ec9e93343e087586946f36f` (rapidyaml 0.16.0 baseline).
+- Licence: MIT, with the rapidyaml copyright and permission notice retained in
+  `LICENSE`.
+
+## Release policy (D19)
+
+This repository has **no remote** and the agent must never create one, push,
+tag, or run `cargo publish`. Local git only (`init`, `commit`, `branch`,
+`diff`, `log`, `submodule update --init`). Crates are brought to a
+*publishable* state (`cargo package` clean, `cargo publish --dry-run` clean);
+the maintainer performs the release, the crates.io name transfer and any
+unpublishing of the old crate.
+
+## Current state
+
+| Item | State |
+|---|---|
+| Phase | **Phase 0 — Freeze the contract: COMPLETE** (2026-11-24) |
+| Last passing gate | `cargo run -p gate -- phase-0` — fmt, clippy and tests across `std` / `alloc` / no-alloc tiers, docs with `-D warnings`, empty `--no-default-features` dep graph, `forbid(unsafe_code)`, oracle pin, package readiness, smell scan (22 files clean) |
+| Next phase | Phase 1 — storage model and filters (safe-Rust spike) |
+| Oracle pin check | `cargo run -p gate -- pin` |
+| Unsafe policy check | `cargo run -p gate -- unsafe` |
+| Publish-readiness check | `cargo run -p gate -- package` |
+| AI-smell scan | `cargo run -p gate -- scan` |
+
+## What exists now
+
+- `crates/ryml` — crate skeleton: `#![forbid(unsafe_code)]`, `#![no_std]`,
+  tiers `std` / `alloc` / none, lints (`unwrap_used`, `expect_used`, `panic`,
+  `todo`, `unimplemented`, `missing_docs`), `BASELINE` pin constant.
+- `tools/gate` — the per-phase gate command.
+- `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
+  Phase 0 smoke: `oracle-cpp emit <file.yaml>` (parse + re-emit).
+- `benches/corpus`, `benches/results` — vendored benchmark corpus and recorded
+  C++ baselines. The Rust harness lands in Phase 7.
+- `fuzz/` — nightly toolchain pin; `cargo-fuzz` targets land in Phase 6.
+- `fixtures/yaml-test-suite` — vendored test-suite snapshot
+  (`data-2022-01-17`, 353 cases).
+- `docs/` — compatibility contract (behaviour matrix), porting inventory,
+  performance gates.
+- `.github/workflows/ci.yml` — feature matrix, MSRV 1.85, oracle build.
+
+## Decisions (all closed — plan §15)
+
+D1 perf gates 5 % geomean / 10 % per-case, fixed at Phase 0 · D2 behavioural
+parity, not C++ API shape · D3 `forbid(unsafe_code)` + audited deps · D4 crate
+name `ryml`, published ≥ 0.4.0 · D5 T3 trait seams from Phase 1, T1 is the
+gate-bearing backend, T3 gate is parity with T1 · D6-D9 serde: `from_tree`
+borrowing, `DeserializeOwned` helpers, YAML 1.2 Core Schema, externally tagged
+enums, `!!binary` base64 · D10 duplicate keys allowed · D11 integer-event
+handler is public API in the core crate · D12 edition 2024, Rust 1.85+ · D13
+`u32` node ids · D14 frozen 0.16.0 snapshot · D15 byte-oriented core, no upfront
+UTF-8 validation · D16 arena fallback for filtered scalars; strict comparison
+is the Phase 2 diagnostic, normalized is the standing gate · D17 no
+`unwrap`/`expect`/`panic!` in library code without an error path or an inline
+invariant comment · D18 new repo + C++ as pinned read-only submodule · D19 the
+agent never publishes or pushes · D20 `serde-ryml` is a separate repository and
+plan; the reference resolver stays here.
+
+## Phase plan (exit gates in the plan, §10)
+
+0 freeze contract → 1 storage model + filters → 2 parser through integer events
+(mandatory perf checkpoint after slice 2, re-run after slice 4) → 3 tree
+handler + tree API → 4 emission → 5 reference resolution → 6 T3 completion,
+capacity sweeps, fuzzing, embedded link test → 7 performance convergence and
+publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
+
+## How to resume
+
+1. `cargo run -p gate -- phase-0` (or the current phase's gate) — see which
+   check fails.
+2. Read the phase section of the plan, then work.
+3. Update this ledger when a gate passes: set the phase, the last passing
+   gate, and any open regressions.
+
+## Log
+
+- 2026-11-24 — Phase 0 gate passes. Repo skeleton, submodule pin `9eb7ceb2`,
+  gate command, ledger, `AI_GUIDELINES.md`, CI matrix (feature tiers + MSRV
+  1.85 + oracle build), vendored test suite (`data-2022-01-17`, 353 cases)
+  and benchmark corpus. C++ oracle smoke-tested:
+  `cmake -S tools/oracle-cpp -B build-oracle && cmake --build build-oracle`
+  then `./build-oracle/oracle-cpp emit <file.yaml>` (parse + re-emit verified).

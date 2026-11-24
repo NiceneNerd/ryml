@@ -1,0 +1,6 @@
+* text=auto
+
+# vendored third-party data must not be re-encoded or line-ending-converted
+fixtures/** -text
+benches/corpus/** -text
+benches/results/** -text

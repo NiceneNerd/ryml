@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # Rust crates must build and test with the submodule absent: no Rust crate
+  # may depend on ext/rapidyaml (D18).
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--no-default-features", "--no-default-features --features alloc"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets ${{ matrix.features }} -- -D warnings
+      - name: test
+        run: cargo test --workspace ${{ matrix.features }}
+      - name: doc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps ${{ matrix.features }}
+      - name: gate scan (AI-code smells)
+        run: cargo run -p gate -- scan
+      - name: phase gate
+        if: ${{ matrix.features == '' }}
+        run: cargo run -p gate -- phase-0
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@1.85
+      - name: test on MSRV
+        run: cargo test -p ryml
+      - name: clippy on MSRV
+        run: cargo clippy -p ryml --all-targets -- -D warnings
+
+  # Builds the C++ oracle from the pinned submodule. Fails loudly on purpose:
+  # a silent skip would hollow out the differential verification story.
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: configure oracle
+        run: cmake -S tools/oracle-cpp -B build-oracle -DCMAKE_BUILD_TYPE=Release
+      - name: build oracle
+        run: cmake --build build-oracle -j
+      - name: smoke run
+        run: ./build-oracle/oracle-cpp emit benches/corpus/scalar_plain_singleline.yml
