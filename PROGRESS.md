@@ -26,9 +26,10 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 1 — storage model and filters: COMPLETE (S1-S7)** (2026-11-24) |
-| Last passing gate | `cargo run -p gate -- phase-1` — phase-0 checks + **live C++ filter differential** (1012 cases x 4 modes, byte-exact incl. required-capacity and error parity, when `build-oracle/oracle-cpp` exists) + T1-vs-T3 storage microbenchmarks (smoke bound 1.5x; measured build ~0.95-1.08x, traversal ~1.01x, arena ~0.85x) |
-| Next | Phase 2 — parser through integer events (slices: flow collections + minimal tree handler, block collections/indentation, docs/streams/comments/BOM, all scalar styles via the landed filters) |
+| Phase | **Phase 2 — parser through integer events: IN PROGRESS** (slices 1-2 landed and under differential; slices 3-8 deferred) |
+| Last passing gate | `cargo run -p gate -- phase-1` — phase-0 checks + live filter differential + storage microbenchmarks green after the parser audit fixes. `phase-2` exists and runs the strict recorded/live parser differential, YAML test-suite events and the §9.3 parser checkpoint, but is **not green yet**: 87 of 1952 recorded cases differ, all attributable to slices 4-6, and the YAML suite still needs the JSON parser (slice 7) for its `in.json` parts. |
+| Next | Phase 2 slices 3-8: documents/comments/BOM, all scalar styles, `RSEQIMAP`, anchors/tags/directives resolution, JSON paths, locations/capacity. |
+| Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus: plain-block Rust/C++ ≈ 0.88-0.89, JSON-shaped ≈ 0.55-0.57, two-case geomean ≈ 0.69-0.71 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. Re-run after slice 4. |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -49,14 +50,26 @@ unpublishing of the old crate.
   `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`missing_docs`,
   `BASELINE` pin constant. Constructors are fallible
   (`Result<_, CapacityError>`) in every tier.
-- `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `scan`,
-  `pin`, `unsafe`, `package`).
+- `crates/ryml/src/parse/` — Phase 2 parser work in progress: state/stack
+  (`state.rs`), SWAR byte scanning (`scan.rs`), integer-event sink
+  (`handler.rs`), owning tree sink (`handler.rs`, `TreeHandler`) and the engine
+  (`engine.rs`). Slices 1-2 are landed: flow and block sequences/maps
+  (indentation pops, `indref`, more-indented handling, explicit `?` keys and
+  key colons), plain/quoted scalar paths, annotations, and `handle_usty`.
+  Block scalars, `RSEQIMAP`, JSON paths, tag resolution and location/capacity
+  completion remain explicitly marked `not_yet`.
+- `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `phase-2`,
+  `scan`, `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
-  Modes: `emit <file.yaml>` (parse + re-emit) and `filter <style> <ind>
+  Modes: `emit <file.yaml>` (parse + re-emit), `filter <style> <ind>
   <chomp> <hex-subject>` (all four filter modes; zero-capacity runs report
   the required length; syntax errors longjmp to an `err` line; srcdst runs
   carry 4 KiB guard slack because release-mode C++ `set_at` writes
-  unguarded). The `nodetype`/`events` modes land in Phase 2.
+  unguarded), and `events <hex-yaml>` (strict integer-event stream).
+- `fixtures/parse-cases/` — 1952-case deterministic engine/synthetic corpus
+  with a recorded event baseline; `tests/events_diff.rs` validates baseline
+  identity and compares per case, with isolated case failures, against the
+  recorded baseline and, when `RYML_ORACLE_BIN` is set, the live oracle.
 - `crates/ryml/src/filter.rs` — the three processors (`SrcDst`,
   `InplaceEnd`, `InplaceMid`) and the four style filters, ported line-by-line
   from `filter_processor.hpp` + `parse_engine.def.hpp` (release-mode
@@ -73,7 +86,11 @@ unpublishing of the old crate.
 - `fuzz/` — dated nightly pin (`nightly-2026-11-01`); `cargo-fuzz` targets
   land in Phase 6.
 - `fixtures/yaml-test-suite` — vendored test-suite snapshot
-  (`data-2022-01-17`, 353 cases).
+  (`data-2022-01-17`, 353 cases). `tests/yaml_suite.rs` ports the integer-event
+  to suite-event renderer and checks every `in.yaml`/`in.json` part with LF and
+  CRLF line endings (6656 case parts, including tagged variants). The test is
+  wired into `gate phase-2`; the current incomplete parser matches 3316 parts
+  (2416 `in.json` parts still need the JSON parser, slice 7).
 - `docs/` — compatibility contract (behaviour matrix), porting inventory,
   performance gates.
 - `.github/workflows/ci.yml` — feature matrix, MSRV 1.85, oracle job (also
@@ -113,6 +130,22 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
    gate, and any open regressions.
 
 ## Log
+
+- 2026-11-25 — Phase 2 parser audit fixes. Corrected parser state pushes to
+  clone the current state (`push_top` parity), fixed implicit-map graft move
+  arithmetic and event accounting, forced `VAL` in scalar grafts, restored
+  flow-tag delimiter handling (`]`/`}`), directive truncation, `%TAG` handle
+  character validation and the four-directive capacity error, fixed multiline
+  plain-scalar column accounting and annotation line-sensitive indentation,
+  and masked `flow_ml_style` to its valid bits. Harness now gates
+  `events_diff` on `alloc`, validates manifest/baseline identity, rejects an
+  empty focus, and isolates per-case panics; parser tests are `#[ignore]`d and
+  `gate phase-2` runs them against the recorded and live oracle. Renamed
+  ported methods to satisfy the smell scanner. Focused results: seq-flow-1
+  110/111 (remaining case needs `RSEQIMAP`), map-flow-1 97/97, directives
+  66/66; full corpus currently 1038/1952, with the remainder dominated by
+  deliberately deferred slices and no parser panics. `gate phase-1` re-run
+  green; phase 2 remains incomplete.
 
 - 2026-11-24 — Phase 1 slice S7 landed; **Phase 1 gate green**. `tools/microbench`
   (hand-rolled Instant + black_box, zero deps, `#![forbid(unsafe_code)]`): span

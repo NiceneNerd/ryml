@@ -11,6 +11,8 @@ use crate::error::CapacityError;
 use crate::id::NodeId;
 use crate::node::Node;
 #[cfg(feature = "alloc")]
+use crate::node_type::NodeType;
+#[cfg(feature = "alloc")]
 use crate::span::Origin;
 use crate::span::Span;
 use crate::store::{ByteStore, FixedBytes, FixedNodes, NodeStore};
@@ -187,6 +189,58 @@ impl<N: NodeStore, B: ByteStore> TreeCore<N, B> {
         Ok(child)
     }
 
+    /// Move a child beneath another parent, preserving sibling order.
+    #[cfg(feature = "alloc")]
+    fn move_child(&mut self, child: NodeId, parent: NodeId, prev: NodeId) {
+        self.rem_hierarchy(child);
+        self.set_hierarchy(child, parent, prev);
+    }
+
+    /// Copy value/container properties without copying key properties.
+    #[cfg(feature = "alloc")]
+    fn copy_props_wo_key(&mut self, dst: NodeId, src: NodeId) {
+        let (src_ty, src_val) = {
+            let src = self.nodes.get(src);
+            (src.ty(), *src.val())
+        };
+        let dst_node = self.nodes.get_mut(dst);
+        let mut ty = src_ty;
+        ty.rem(NodeType::KEYMASK_);
+        dst_node.ty_mut().set(ty);
+        *dst_node.val_mut() = src_val;
+    }
+
+    /// Port of `Tree::set_root_as_stream()` for parser stream promotion.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError> {
+        let root = NodeId::ROOT;
+        let root_ty = self.nodes.get(root).ty();
+        if root_ty.is_stream() {
+            return Ok(self.nodes.get(root).raw_first_child());
+        }
+        let has_children = self.nodes.get(root).raw_first_child().is_some();
+        let next_doc = self.append_child(root)?;
+        if !has_children && !root_ty.is_container() {
+            self.nodes.get_mut(root).ty_mut().add(NodeType::SEQ);
+        }
+        self.copy_props_wo_key(next_doc, root);
+        self.nodes.get_mut(next_doc).ty_mut().add(NodeType::DOC);
+        if !has_children && !root_ty.is_container() {
+            self.nodes.get_mut(next_doc).ty_mut().rem(NodeType::SEQ);
+        } else if has_children {
+            let mut prev = NodeId::NONE;
+            let mut child = self.nodes.get(root).raw_first_child();
+            while child != next_doc {
+                let next = self.nodes.get(child).raw_next_sibling();
+                self.move_child(child, next_doc, prev);
+                prev = child;
+                child = next;
+            }
+        }
+        self.nodes.get_mut(root).ty_mut().set(NodeType::STREAM);
+        Ok(next_doc)
+    }
+
     /// Port of C++ `Tree::clear()`: drop all nodes but the root, keeping the
     /// allocation. The arena is *not* cleared (C++ `clear_arena` is separate).
     pub(crate) fn clear(&mut self) -> Result<(), CapacityError> {
@@ -269,6 +323,14 @@ impl Tree {
     /// so `id` is within the live range.
     pub fn node(&self, id: NodeId) -> &Node {
         self.core.nodes.get(id)
+    }
+
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.core.nodes.get_mut(id)
+    }
+
+    pub(crate) fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError> {
+        self.core.set_root_as_stream()
     }
 
     /// Append a child as the last child of `parent`.

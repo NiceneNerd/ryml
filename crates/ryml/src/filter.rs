@@ -79,6 +79,44 @@ impl From<FilterError> for CapacityError {
 // processors
 // ---------------------------------------------------------------------------
 
+/// The set of characters which stop a bulk copy run in the style filters.
+///
+/// The C++ filters copy one character at a time; this port copies the
+/// maximal run of ordinary characters at once, which is equivalent (the
+/// write position never overtakes the read position) and faster.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StopSet {
+    /// Plain style: space, newline, carriage return.
+    Plain,
+    /// Single-quoted style: space, tab, newline, carriage return, quote.
+    Squoted,
+    /// Double-quoted style: space, tab, newline, carriage return, backslash.
+    Dquoted,
+}
+
+impl StopSet {
+    /// Whether `b` ends the run.
+    #[inline(always)]
+    pub fn contains(self, b: u8) -> bool {
+        match self {
+            StopSet::Plain => b == b' ' || b == b'\n' || b == b'\r',
+            StopSet::Squoted => b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'\'',
+            StopSet::Dquoted => b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'\\',
+        }
+    }
+
+    /// The first stop byte in `haystack` (SWAR-accelerated; the plain set is
+    /// narrower, so it uses the three-byte scan).
+    #[inline(always)]
+    pub fn find_stop(self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            StopSet::Plain => crate::swar::find_byte3(haystack, b' ', b'\n', b'\r'),
+            StopSet::Squoted => crate::swar::find_any5(haystack, *b" \t\n\r'"),
+            StopSet::Dquoted => crate::swar::find_any5(haystack, *b" \t\n\r\\"),
+        }
+    }
+}
+
 /// The shared mechanical surface of the three C++ filter processors.
 trait Processor {
     /// The current subject (for `InplaceMid` the length grows in place).
@@ -105,6 +143,9 @@ trait Processor {
             0
         }
     }
+    /// Copy the maximal run of characters which are not in `stop`, returning
+    /// how many were copied.
+    fn copy_run(&mut self, stop: StopSet) -> usize;
     fn skip(&mut self, n: usize) {
         self.set_rpos(self.rpos() + n);
     }
@@ -172,6 +213,37 @@ impl Processor for SrcDst<'_> {
     }
     fn set_rpos(&mut self, rpos: usize) {
         self.rpos = rpos;
+    }
+    fn has_more(&self) -> bool {
+        self.rpos < self.src.len()
+    }
+    fn curr(&self) -> u8 {
+        self.src[self.rpos]
+    }
+    fn nextch(&self) -> u8 {
+        let rpos = self.rpos + 1;
+        if rpos < self.src.len() {
+            self.src[rpos]
+        } else {
+            0
+        }
+    }
+    fn copy_run(&mut self, stop: StopSet) -> usize {
+        let n = stop
+            .find_stop(&self.src[self.rpos..])
+            .unwrap_or(self.src.len() - self.rpos);
+        if n > 0 {
+            if self.wpos + n <= self.dst.len() {
+                self.copy_n(n);
+            } else {
+                // Not enough room: copy one by one, as the C++ does, so the
+                // partially written destination matches byte for byte.
+                for _ in 0..n {
+                    self.copy1();
+                }
+            }
+        }
+        n
     }
     fn set(&mut self, c: u8) {
         if self.wpos < self.dst.len() {
@@ -276,6 +348,31 @@ impl Processor for InplaceEnd<'_> {
     }
     fn set_rpos(&mut self, rpos: usize) {
         self.rpos = rpos;
+    }
+    fn has_more(&self) -> bool {
+        self.rpos < self.len
+    }
+    fn curr(&self) -> u8 {
+        self.buf[self.rpos]
+    }
+    fn nextch(&self) -> u8 {
+        let rpos = self.rpos + 1;
+        if rpos < self.len { self.buf[rpos] } else { 0 }
+    }
+    fn copy_run(&mut self, stop: StopSet) -> usize {
+        let n = stop
+            .find_stop(&self.buf[self.rpos..self.len])
+            .unwrap_or(self.len - self.rpos);
+        if n > 0 {
+            if self.wpos + n <= self.wcap {
+                self.copy_n(n);
+            } else {
+                for _ in 0..n {
+                    self.copy1();
+                }
+            }
+        }
+        n
     }
     fn set(&mut self, c: u8) {
         if self.wpos < self.wcap {
@@ -389,6 +486,31 @@ impl Processor for InplaceMid<'_> {
     }
     fn set_rpos(&mut self, rpos: usize) {
         self.rpos = rpos;
+    }
+    fn has_more(&self) -> bool {
+        self.rpos < self.len
+    }
+    fn curr(&self) -> u8 {
+        self.buf[self.rpos]
+    }
+    fn nextch(&self) -> u8 {
+        let rpos = self.rpos + 1;
+        if rpos < self.len { self.buf[rpos] } else { 0 }
+    }
+    fn copy_run(&mut self, stop: StopSet) -> usize {
+        let n = stop
+            .find_stop(&self.buf[self.rpos..self.len])
+            .unwrap_or(self.len - self.rpos);
+        if n > 0 {
+            if self.wpos + n <= self.wcap {
+                self.copy_n(n);
+            } else {
+                for _ in 0..n {
+                    self.copy1();
+                }
+            }
+        }
+        n
     }
     fn set(&mut self, c: u8) {
         if self.wpos < self.wcap {
@@ -526,7 +648,7 @@ fn first_not_of_set(s: &[u8], from: usize, set: &[u8]) -> Option<usize> {
 }
 
 fn first_of(s: &[u8], from: usize, c: u8) -> Option<usize> {
-    (from..s.len()).find(|&i| s[i] == c)
+    crate::swar::find_byte(&s[from..], c).map(|p| from + p)
 }
 
 /// `csubstr::trimr` restricted to the given set: the length after trimming
@@ -594,9 +716,9 @@ fn ws_to_first_nonspace<P: Processor>(p: &mut P) -> bool {
     let found = {
         let src = p.src();
         let first_pos = if rpos > 0 {
-            first_not_of_set(src, rpos, b" \t")
+            crate::swar::find_not_any2(&src[rpos..], b' ', b'\t').map(|p| rpos + p)
         } else {
-            first_not_of_set(src, rpos, b" ")
+            crate::swar::find_not_byte(&src[rpos..], b' ').map(|p| rpos + p)
         };
         first_pos.map(|fp| (fp, src[fp]))
     };
@@ -811,6 +933,10 @@ fn dquoted_backslash<P: Processor>(p: &mut P) -> Result<(), FilterError> {
 
 fn filter_plain_impl<P: Processor>(p: &mut P, indentation: usize) -> Result<(), FilterError> {
     while p.has_more() {
+        // Copy the run of ordinary characters in one go.
+        if p.copy_run(StopSet::Plain) > 0 {
+            continue;
+        }
         match p.curr() {
             b' ' => ws_skip_trailing(p), // no tab tokens by default
             b'\n' => nl_plain(p, indentation),
@@ -823,6 +949,9 @@ fn filter_plain_impl<P: Processor>(p: &mut P, indentation: usize) -> Result<(), 
 
 fn filter_squoted_impl<P: Processor>(p: &mut P) -> Result<(), FilterError> {
     while p.has_more() {
+        if p.copy_run(StopSet::Squoted) > 0 {
+            continue;
+        }
         match p.curr() {
             b' ' | b'\t' => ws_copy_trailing(p),
             b'\n' => nl_squoted(p),
@@ -843,6 +972,9 @@ fn filter_squoted_impl<P: Processor>(p: &mut P) -> Result<(), FilterError> {
 
 fn filter_dquoted_impl<P: Processor>(p: &mut P) -> Result<(), FilterError> {
     while p.has_more() {
+        if p.copy_run(StopSet::Dquoted) > 0 {
+            continue;
+        }
         match p.curr() {
             b' ' | b'\t' => ws_copy_trailing(p),
             b'\n' => nl_dquoted(p),

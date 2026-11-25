@@ -5,6 +5,7 @@ project(ryml-oracle-cpp LANGUAGES CXX)
 # from the pinned submodule at ext/rapidyaml (commit 9eb7ceb2, decision D18).
 # No Rust crate may depend on this directory or on the submodule; only this
 # CMake project and the C++ benchmark baselines touch it.
+set(RYML_EXTRA_INTS ON CACHE BOOL "" FORCE) # for the integer-events handler
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../ext/rapidyaml
                  ${CMAKE_CURRENT_BINARY_DIR}/rapidyaml
                  EXCLUDE_FROM_ALL)

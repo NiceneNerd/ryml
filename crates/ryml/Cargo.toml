@@ -19,6 +19,22 @@ std = ["alloc"]
 # with `cargo tree -p ryml --no-default-features`).
 [dependencies]
 
+# The parser differential needs the alloc-gated parser and event recorder.
+[[test]]
+name = "events_diff"
+path = "tests/events_diff.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "yaml_suite"
+path = "tests/yaml_suite.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "tree_parse"
+path = "tests/tree_parse.rs"
+required-features = ["alloc"]
+
 [lints.rust]
 missing_docs = "deny"
 

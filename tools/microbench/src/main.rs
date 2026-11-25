@@ -15,8 +15,11 @@
 #![forbid(unsafe_code)]
 
 use ryml::filter::{self, Chomp};
+use ryml::parse::{IntsHandler, ParserOptions, parse_in_place};
 use ryml::{FixedTree, Node, NodeId, Span, Tree};
 use std::hint::black_box;
+use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 fn iters() -> usize {
@@ -346,7 +349,423 @@ fn bench_tree() {
     report_ratio("arena alloc ratio", t1_alloc / 1024.0, t3_alloc / 1024.0);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2 slice-2 parser checkpoint (plan §9.3)
+// ---------------------------------------------------------------------------
+
+const CHECKPOINT_TARGET_BYTES: usize = 4 * 1024 * 1024;
+const CHECKPOINT_CASE_LIMIT: f64 = 1.10;
+const CHECKPOINT_GEOMEAN_LIMIT: f64 = 1.0 / 0.95;
+
+#[derive(Clone, Copy)]
+struct CheckpointMeasurement {
+    digest: u64,
+    total_ns: u128,
+    /// Median per-parse time: the robust estimator used for the ratio.
+    median_ns: u128,
+}
+
+/// FNV-1a over the same explicitly little-endian, length-delimited event dump
+/// as `oracle-cpp bench-ints`. This checks parity, not cryptographic integrity.
+fn digest_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h
+}
+
+fn digest_u32(h: u64, value: u32) -> u64 {
+    digest_update(h, &value.to_le_bytes())
+}
+
+fn digest_u64(h: u64, value: u64) -> u64 {
+    digest_update(h, &value.to_le_bytes())
+}
+
+fn ints_digest(handler: &IntsHandler, src: &[u8]) -> u64 {
+    let mut h = 14_695_981_039_346_656_037;
+    h = digest_u64(h, handler.evts().len() as u64);
+    for &evt in handler.evts() {
+        h = digest_u32(h, evt as u32);
+    }
+    h = digest_u64(h, src.len() as u64);
+    h = digest_update(h, src);
+    h = digest_u64(h, handler.arena().len() as u64);
+    digest_update(h, handler.arena())
+}
+
+/// Measure fresh, resizing Rust handlers. Source restoration, digesting and
+/// handler destruction are all outside the accumulated timed regions.
+///
+/// This is also the `parser-bench` subcommand body, so the checkpoint can run
+/// the Rust side in its own fresh process: a long-lived benchmark process is
+/// thermally throttled and frequency-scaled differently from the short-lived
+/// oracle process, which would bias the paired comparison.
+fn bench_rust_ints(file: &str, inner: usize) -> Result<CheckpointMeasurement, String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    if source.is_empty() {
+        return Err(format!("empty benchmark corpus: {file}"));
+    }
+    let mut buf = source.clone();
+    let mut total_ns = 0u128;
+    // Per-parse times: the median is the robust estimator of the parse cost
+    // (the mean is dominated by scheduler interference on shared machines).
+    let mut per_parse_ns = Vec::with_capacity(inner);
+    let mut digest = 0;
+    for iteration in 0..inner {
+        buf.copy_from_slice(&source);
+        let begin = Instant::now();
+        let handler = parse_in_place(
+            IntsHandler::new(),
+            black_box(&mut buf[..]),
+            ParserOptions::default(),
+        )
+        .map_err(|e| format!("Rust parse failed at iteration {}: {e:?}", iteration + 1))?;
+        let this_ns = begin.elapsed().as_nanos();
+        total_ns = total_ns.saturating_add(this_ns);
+        per_parse_ns.push(this_ns as u64);
+        let current = ints_digest(&handler, &buf);
+        if iteration != 0 && current != digest {
+            return Err(format!(
+                "non-deterministic Rust event digest at iteration {}",
+                iteration + 1
+            ));
+        }
+        digest = current;
+        black_box(digest);
+    }
+    per_parse_ns.sort_unstable();
+    let median_ns = per_parse_ns[per_parse_ns.len() / 2] as u128;
+    Ok(CheckpointMeasurement {
+        digest,
+        total_ns,
+        median_ns,
+    })
+}
+
+/// Run the Rust side in a fresh child process and return its internally timed
+/// result. The child prints the oracle's `ok <digest> <total-ns> <inner>`
+/// format.
+fn bench_rust_process(file: &str, inner: usize) -> Result<CheckpointMeasurement, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not resolve the microbench executable: {e}"))?;
+    let output = Command::new(&exe)
+        .arg("parser-bench")
+        .arg(file)
+        .arg(inner.to_string())
+        .output()
+        .map_err(|e| format!("could not execute {}: {e}", exe.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} parser-bench failed ({}): {}",
+            exe.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_bench_output("microbench", &output.stdout, inner)
+}
+
+/// Parse the `ok <digest> <total-ns> <inner>` line shared by both sides.
+fn parse_bench_output(
+    label: &str,
+    stdout: &[u8],
+    inner: usize,
+) -> Result<CheckpointMeasurement, String> {
+    let stdout =
+        std::str::from_utf8(stdout).map_err(|e| format!("{label} output is not UTF-8: {e}"))?;
+    let fields: Vec<&str> = stdout.split_whitespace().collect();
+    if fields.len() != 5 || fields[0] != "ok" {
+        return Err(format!("malformed {label} output: {stdout:?}"));
+    }
+    let digest = u64::from_str_radix(fields[1], 16)
+        .map_err(|e| format!("invalid {label} digest {:?}: {e}", fields[1]))?;
+    let median_ns = fields[2]
+        .parse::<u128>()
+        .map_err(|e| format!("invalid {label} median time {:?}: {e}", fields[2]))?;
+    let actual_inner = fields[3]
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {label} inner count {:?}: {e}", fields[3]))?;
+    let total_ns = fields[4]
+        .parse::<u128>()
+        .map_err(|e| format!("invalid {label} total time {:?}: {e}", fields[4]))?;
+    if actual_inner != inner {
+        return Err(format!(
+            "{label} inner count mismatch: requested {inner}, got {actual_inner}"
+        ));
+    }
+    if total_ns == 0 || median_ns == 0 {
+        return Err(format!("{label} reported zero elapsed time"));
+    }
+    Ok(CheckpointMeasurement {
+        digest,
+        total_ns,
+        median_ns,
+    })
+}
+
+/// The oracle times internally, so process creation and IPC stay outside the
+/// measured regions just like source restoration in the Rust loop.
+fn bench_oracle_ints(
+    oracle: &Path,
+    file: &str,
+    inner: usize,
+) -> Result<CheckpointMeasurement, String> {
+    let output = Command::new(oracle)
+        .arg("bench-ints")
+        .arg(file)
+        .arg(inner.to_string())
+        .output()
+        .map_err(|e| format!("could not execute {}: {e}", oracle.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} bench-ints failed ({}): {}",
+            oracle.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_bench_output("oracle-cpp", &output.stdout, inner)
+}
+
+fn median(values: &mut [f64]) -> Result<f64, String> {
+    if values.is_empty() {
+        return Err("cannot take the median of zero samples".to_string());
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 0 {
+        Ok((values[mid - 1] + values[mid]) / 2.0)
+    } else {
+        Ok(values[mid])
+    }
+}
+
+struct CheckpointCaseReport {
+    digest: u64,
+    inner: usize,
+    samples: usize,
+    rust_ns: f64,
+    cpp_ns: f64,
+    ratio: f64,
+}
+
+fn bench_checkpoint_case(file: &str, oracle: &Path) -> Result<CheckpointCaseReport, String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    if source.is_empty() {
+        return Err(format!("empty checkpoint corpus: {file}"));
+    }
+    let inner = CHECKPOINT_TARGET_BYTES.div_ceil(source.len()).max(1);
+    // At least nine paired samples: the median of five is too jumpy on a
+    // shared machine, where a single interfering sample can move it.
+    let samples = iters().max(9);
+
+    // Warm both implementations at the same inner count before collecting any
+    // paired samples. Every warm and measured result is checked for parity.
+    let rust_warm = bench_rust_process(file, inner)?;
+    let cpp_warm = bench_oracle_ints(oracle, file, inner)?;
+    if rust_warm.digest != cpp_warm.digest {
+        return Err(format!(
+            "event digest mismatch: Rust {:016x}, C++ {:016x}",
+            rust_warm.digest, cpp_warm.digest
+        ));
+    }
+
+    let mut ratios = Vec::with_capacity(samples);
+    let mut rust_times = Vec::with_capacity(samples);
+    let mut cpp_times = Vec::with_capacity(samples);
+    for sample in 0..samples {
+        // Alternate the order to avoid consistently favoring either side.
+        let (rust, cpp) = if sample % 2 == 0 {
+            let rust = bench_rust_process(file, inner)?;
+            let cpp = bench_oracle_ints(oracle, file, inner)?;
+            (rust, cpp)
+        } else {
+            let cpp = bench_oracle_ints(oracle, file, inner)?;
+            let rust = bench_rust_process(file, inner)?;
+            (rust, cpp)
+        };
+        if rust.digest != cpp.digest {
+            return Err(format!(
+                "event digest mismatch in pair {}: Rust {:016x}, C++ {:016x}",
+                sample + 1,
+                rust.digest,
+                cpp.digest
+            ));
+        }
+        ratios.push(rust.median_ns as f64 / cpp.median_ns as f64);
+        rust_times.push(rust.median_ns as f64);
+        cpp_times.push(cpp.median_ns as f64);
+    }
+
+    Ok(CheckpointCaseReport {
+        digest: rust_warm.digest,
+        inner,
+        samples,
+        rust_ns: median(&mut rust_times)?,
+        cpp_ns: median(&mut cpp_times)?,
+        ratio: median(&mut ratios)?,
+    })
+}
+
+fn parser_checkpoint(oracle: &Path) -> Result<(), String> {
+    let cases = [
+        (
+            "plain-block",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/scalar_plain_multiline.yml"
+            ),
+        ),
+        (
+            "json-shaped",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/compile_commands.json"
+            ),
+        ),
+    ];
+    println!(
+        "parser-checkpoint: samples={} target={} MiB/oracle-invocation",
+        iters().max(1),
+        CHECKPOINT_TARGET_BYTES / (1024 * 1024)
+    );
+    let mut reports = Vec::new();
+    let mut failures = 0usize;
+    for (name, file) in cases {
+        match bench_checkpoint_case(file, oracle) {
+            Ok(report) => {
+                let passed = report.ratio <= CHECKPOINT_CASE_LIMIT;
+                println!(
+                    "{name}: digest={:016x} inner={} samples={}",
+                    report.digest, report.inner, report.samples
+                );
+                println!(
+                    "  median C++ {:>12.1} ns/parse; Rust {:>12.1} ns/parse",
+                    report.cpp_ns, report.rust_ns
+                );
+                println!(
+                    "  paired-median Rust/C++ time ratio {:>7.4} (limit {:.4}): {}",
+                    report.ratio,
+                    CHECKPOINT_CASE_LIMIT,
+                    if passed { "PASS" } else { "FAIL" }
+                );
+                if !passed {
+                    failures += 1;
+                }
+                reports.push(report);
+            }
+            Err(e) => {
+                println!("{name}: ERROR: {e}");
+                failures += 1;
+            }
+        }
+    }
+
+    if reports.len() == cases.len() {
+        let geomean = reports
+            .iter()
+            .map(|report| report.ratio)
+            .product::<f64>()
+            .powf(1.0 / reports.len() as f64);
+        let passed = geomean <= CHECKPOINT_GEOMEAN_LIMIT;
+        println!(
+            "two-case geomean time ratio {:.4} (limit {:.4}; throughput >= 0.95x): {}",
+            geomean,
+            CHECKPOINT_GEOMEAN_LIMIT,
+            if passed { "PASS" } else { "FAIL" }
+        );
+        if !passed {
+            failures += 1;
+        }
+    } else {
+        println!("two-case geomean time ratio: unavailable");
+    }
+
+    if failures == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "parser checkpoint failed ({failures} gate/case failures)"
+        ))
+    }
+}
+
+/// Parse `file` repeatedly, timing only the parse. Used for profiling the
+/// Rust side of the §9.3 checkpoint in isolation.
+fn parser_loop(file: &str, iters: usize) -> Result<(), String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    let mut buf = source.clone();
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..iters {
+        buf.copy_from_slice(&source);
+        let begin = Instant::now();
+        let handler = parse_in_place(
+            IntsHandler::new(),
+            black_box(&mut buf[..]),
+            ParserOptions::default(),
+        )
+        .map_err(|e| format!("parse failed at iteration {}: {e:?}", iteration + 1))?;
+        samples.push(begin.elapsed().as_nanos() as f64);
+        black_box(handler.evts().len());
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let min = samples.first().copied().unwrap_or(0.0);
+    let median = samples[samples.len() / 2];
+    println!("{file}: {iters} parses, min {min:.1} ns/parse, median {median:.1} ns/parse");
+    Ok(())
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "parser-checkpoint" {
+        if let Err(e) = parser_checkpoint(Path::new(&args[2])) {
+            eprintln!("microbench: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if (args.len() == 3 || args.len() == 4) && args[1] == "parser-loop" {
+        let iters = args
+            .get(3)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100);
+        if let Err(e) = parser_loop(&args[2], iters) {
+            eprintln!("microbench: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 4 && args[1] == "parser-bench" {
+        let inner = match args[3].parse::<usize>() {
+            Ok(inner) if inner > 0 => inner,
+            _ => {
+                eprintln!("parser-bench: inner must be a positive decimal integer");
+                std::process::exit(2);
+            }
+        };
+        match bench_rust_ints(&args[2], inner) {
+            Ok(measurement) => {
+                println!(
+                    "ok {:016x} {} {} {}",
+                    measurement.digest, measurement.median_ns, inner, measurement.total_ns
+                );
+            }
+            Err(e) => {
+                eprintln!("microbench: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.len() != 1 {
+        eprintln!(
+            "usage: microbench [parser-checkpoint <oracle-cpp>] [parser-loop <file> [iters]] [parser-bench <file> <inner>]"
+        );
+        std::process::exit(2);
+    }
+
     println!("microbench: nodes={} iters={}", nodes(), iters());
     bench_spans();
     bench_filters();

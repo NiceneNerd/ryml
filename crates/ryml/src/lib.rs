@@ -7,11 +7,14 @@
 //!
 //! ## Status
 //!
-//! Phase 1 of the porting plan (in progress): the data model (`NodeId`,
+//! Phase 1 of the porting plan is complete: the data model (`NodeId`,
 //! `Span`, `NodeType`, `Scalar`, `Node`), the storage seams with growable and
-//! fixed backends, the tree core (free list, hierarchy, arena) and span
-//! resolution are in place. Filters, the parser, the emitter and the resolver
-//! land in later phases; see `PROGRESS.md` at the repository root.
+//! fixed backends, the tree core (free list, hierarchy, arena), span
+//! resolution and the scalar filters are in place. Phase 2 (parser through
+//! integer events) is in progress: the alloc-gated `parse` module currently
+//! covers the flow/scalar/directive slices under differential testing, while
+//! block containers, block scalars, JSON paths and tag resolution are still
+//! being ported. See `PROGRESS.md` at the repository root.
 //!
 //! ## Build tiers
 //!
@@ -52,13 +55,20 @@ extern crate std;
 extern crate std;
 
 mod error;
+pub mod evt;
 pub mod filter;
 mod id;
 mod node;
 mod node_type;
+// The parser engine currently requires an allocator for its state stack and
+// the growable integer-event recorder; the no-alloc tier parses into fixed
+// caller buffers once the fixed sinks land (Phase 2/7 wiring).
+#[cfg(feature = "alloc")]
+pub mod parse;
 mod scalar;
 mod span;
 mod store;
+mod swar;
 mod tree;
 
 pub use crate::error::{CapacityError, Resource};

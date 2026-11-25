@@ -135,6 +135,18 @@ impl NodeType {
         self.0
     }
 
+    /// Convert value properties to key properties (C++ `_val2key_`).
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) const fn val_to_key(self) -> NodeType {
+        let mut bits = (self.0 & (Self::VALMASK_.0 | Self::VAL_STYLE.0)) >> 1;
+        bits &= !(Self::VALMASK_.0 | Self::VAL_STYLE.0);
+        bits |= Self::KEY.0;
+        if self.has_any(Self::VALNIL) {
+            bits |= Self::KEYNIL.0;
+        }
+        NodeType(bits)
+    }
+
     /// Whether any bit of `t` is set.
     pub const fn has_any(self, t: NodeType) -> bool {
         (self.0 & t.0) != 0
@@ -390,6 +402,30 @@ impl NodeType {
     /// Remove all style bits.
     pub fn clear_style(&mut self) {
         self.0 &= !Self::STYLE.0;
+    }
+}
+
+// C++ `type_bits` is an integer, so bitwise operators are part of its API.
+impl core::ops::BitOr for NodeType {
+    type Output = NodeType;
+    #[inline(always)]
+    fn bitor(self, rhs: NodeType) -> NodeType {
+        NodeType(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for NodeType {
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: NodeType) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for NodeType {
+    type Output = NodeType;
+    #[inline(always)]
+    fn bitand(self, rhs: NodeType) -> NodeType {
+        NodeType(self.0 & rhs.0)
     }
 }
 

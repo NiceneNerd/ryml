@@ -18,16 +18,46 @@
 //       reported as `err` (the C++ error position is document-relative and
 //       not comparable in standalone mode; parity is error-vs-error).
 //
-// The integer-event and canonical-tree-dump subcommands that the
-// differential harness compares against land in Phase 2.
+//   events <hex-yaml>
+//       Phase 2 parser differential. Parses the subject (hex-encoded argv,
+//       binary-safe) in place into a mutable copy with
+//       extra::ievt::EventHandlerInts<true> (resizing event/arena buffers,
+//       default ParserOptions) and prints a strict flat dump:
+//         ok
+//         evts <n>
+//         e <slot-as-8-hex-digits>      (one per event-array slot, in order)
+//         src <len>
+//         s <hex of the in-place-modified source bytes>
+//         arena <used-len>
+//         a <hex of the used arena bytes>
+//       or, when a parse error longjmps out:
+//         err <offset> <line> <col>   (document-relative location)
+//       The event array layout is the one from c4/yml/extra/event_ints.hpp:
+//       flag-only events take one slot; WSTR/RREF events take three
+//       (bits, offset, length) and set PEX2 on the following slot. String
+//       offsets index the source buffer, or the arena when AREN is set.
+//
+//   bench-ints <file> <inner>
+//       Phase 2 parser checkpoint. Restores the file bytes before each of
+//       `inner` fresh, resizing integer-event parses, but leaves restoration
+//       and digest calculation outside the accumulated steady-clock time.
+//       Prints `ok <digest> <median-ns> <inner> <total-ns>`; the digest covers
+//       the event slots, modified source and used arena from every parse, and
+//       the median is the per-parse median (robust against interference).
+//
+// The canonical-tree-dump subcommand lands with Phase 3.
 
 #include <ryml.hpp>
 #include <ryml_std.hpp>
 
 #include <c4/yml/parse_engine.hpp>
 #include <c4/yml/event_handler_tree.hpp>
+#include <c4/yml/extra/event_handler_ints.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <csetjmp>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,16 +70,22 @@ namespace {
 
 std::jmp_buf g_err_jmp;
 bool g_had_err = false;
+bool g_err_is_basic = false;
+c4::yml::Location g_err_ymlloc; // captured for the events mode's strict error line
 
-void error_parse_cb(c4::csubstr /*msg*/, c4::yml::ErrorDataParse const & /*errdata*/, void * /*user*/)
+void error_parse_cb(c4::csubstr /*msg*/, c4::yml::ErrorDataParse const &errdata, void * /*user*/)
 {
     g_had_err = true;
+    g_err_is_basic = false;
+    g_err_ymlloc = errdata.ymlloc;
     std::longjmp(g_err_jmp, 1);
 }
 
-void error_basic_cb(c4::csubstr /*msg*/, c4::yml::ErrorDataBasic const & /*errdata*/, void * /*user*/)
+void error_basic_cb(c4::csubstr msg, c4::yml::ErrorDataBasic const & /*errdata*/, void * /*user*/)
 {
     g_had_err = true;
+    g_err_is_basic = true;
+    std::fprintf(stderr, "oracle internal error: %.*s\n", static_cast<int>(msg.len), msg.str);
     std::longjmp(g_err_jmp, 1);
 }
 
@@ -174,6 +210,212 @@ int hex_nibble(char c)
     return -1;
 }
 
+std::string decode_hex(const std::string &hex, bool *ok)
+{
+    *ok = hex.size() % 2 == 0;
+    std::string out;
+    if(!*ok)
+        return out;
+    out.reserve(hex.size() / 2);
+    for(size_t i = 0; i < hex.size(); i += 2)
+    {
+        const int hi = hex_nibble(hex[i]);
+        const int lo = hex_nibble(hex[i + 1]);
+        if(hi < 0 || lo < 0)
+        {
+            *ok = false;
+            return {};
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
+
+// Phase 2: integer-event differential. See the header comment for the
+// output format.
+int events_main(int argc, char **argv)
+{
+    if(argc != 3)
+    {
+        std::fprintf(stderr, "usage: oracle-cpp events <hex-yaml>\n");
+        return 2;
+    }
+    bool ok = false;
+    const std::string yaml = decode_hex(argv[2], &ok);
+    if(!ok)
+    {
+        std::fprintf(stderr, "invalid hex subject\n");
+        return 2;
+    }
+
+    using Handler = c4::yml::extra::ievt::EventHandlerInts<true>;
+    c4::yml::Callbacks cb;
+    cb.set_error_parse(error_parse_cb);
+    cb.set_error_basic(error_basic_cb);
+    Handler handler{cb};
+    c4::yml::ParseEngine<Handler> parser(&handler);
+
+    std::vector<char> buf(yaml.begin(), yaml.end());
+    c4::substr src = c4::to_substr(buf);
+    if(setjmp(g_err_jmp) != 0)
+    {
+        if(g_err_is_basic)
+        {
+            // Not a YAML parse error. Do not let the recorder store an
+            // npos location as if it were a valid corpus result.
+            return 3;
+        }
+        // Strict error line: document-relative offset/line/col of the error.
+        std::printf("err %zu %zu %zu\n", g_err_ymlloc.offset, g_err_ymlloc.line, g_err_ymlloc.col);
+        return 0;
+    }
+    handler.reset(src);
+    parser.parse_in_place_ev("", src);
+
+    const c4::yml::extra::ievt::Buffers b = handler.get_buffers();
+    const size_t arena_used = handler.required_size_arena();
+    std::printf("ok\n");
+    std::printf("evts %d\n", static_cast<int>(b.evts.len));
+    for(int i = 0; i < b.evts.len; ++i)
+        std::printf("e %08x\n", static_cast<unsigned>(static_cast<uint32_t>(b.evts.ptr[i])));
+    std::printf("src %zu\n", b.src.len);
+    std::printf("s ");
+    print_hex(reinterpret_cast<const unsigned char *>(b.src.str), b.src.len);
+    std::fputc('\n', stdout);
+    std::printf("arena %zu\n", arena_used);
+    std::printf("a ");
+    print_hex(reinterpret_cast<const unsigned char *>(b.arena.str), arena_used);
+    std::fputc('\n', stdout);
+    return 0;
+}
+
+// FNV-1a over an explicitly little-endian, length-delimited event dump. This
+// is a parity checksum, not a cryptographic hash; the fixed encoding keeps it
+// identical between the C++ oracle and the Rust checkpoint driver.
+uint64_t digest_update(uint64_t h, const void *data, size_t len)
+{
+    const unsigned char *bytes = static_cast<const unsigned char *>(data);
+    for(size_t i = 0; i < len; ++i)
+    {
+        h ^= bytes[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+uint64_t digest_u32(uint64_t h, uint32_t v)
+{
+    for(unsigned i = 0; i < 4; ++i)
+    {
+        const unsigned char byte = static_cast<unsigned char>((v >> (8 * i)) & 0xffu);
+        h = digest_update(h, &byte, 1);
+    }
+    return h;
+}
+
+uint64_t digest_u64(uint64_t h, uint64_t v)
+{
+    for(unsigned i = 0; i < 8; ++i)
+    {
+        const unsigned char byte = static_cast<unsigned char>((v >> (8 * i)) & 0xffu);
+        h = digest_update(h, &byte, 1);
+    }
+    return h;
+}
+
+template<class Handler>
+uint64_t digest_ints(Handler const &handler)
+{
+    const c4::yml::extra::ievt::Buffers b = handler.get_buffers();
+    const size_t arena_used = handler.required_size_arena();
+    uint64_t h = UINT64_C(14695981039346656037);
+    h = digest_u64(h, static_cast<uint64_t>(b.evts.len));
+    for(int i = 0; i < b.evts.len; ++i)
+        h = digest_u32(h, static_cast<uint32_t>(b.evts.ptr[i]));
+    h = digest_u64(h, static_cast<uint64_t>(b.src.len));
+    h = digest_update(h, b.src.str, b.src.len);
+    h = digest_u64(h, static_cast<uint64_t>(arena_used));
+    h = digest_update(h, b.arena.str, arena_used);
+    return h;
+}
+
+int bench_ints_main(int argc, char **argv)
+{
+    if(argc != 4)
+    {
+        std::fprintf(stderr, "usage: oracle-cpp bench-ints <file> <inner>\n");
+        return 2;
+    }
+    char *end = nullptr;
+    const unsigned long long inner = std::strtoull(argv[3], &end, 10);
+    if(end == argv[3] || *end != '\0' || inner == 0 || argv[3][0] == '-')
+    {
+        std::fprintf(stderr, "inner must be a positive decimal integer\n");
+        return 2;
+    }
+    std::ifstream in(argv[2], std::ios::binary);
+    if(!in)
+    {
+        std::fprintf(stderr, "cannot open %s\n", argv[2]);
+        return 2;
+    }
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    const std::string yaml = contents.str();
+
+    using Handler = c4::yml::extra::ievt::EventHandlerInts<true>;
+    c4::yml::Callbacks cb;
+    cb.set_error_parse(error_parse_cb);
+    cb.set_error_basic(error_basic_cb);
+    std::vector<char> buf(yaml.size());
+    c4::substr src = c4::to_substr(buf);
+    if(setjmp(g_err_jmp) != 0)
+    {
+        if(g_err_is_basic)
+            return 3;
+        std::fprintf(stderr, "parse error at %zu:%zu:%zu\n", g_err_ymlloc.offset,
+                     g_err_ymlloc.line, g_err_ymlloc.col);
+        return 3;
+    }
+
+    uint64_t elapsed_ns = 0;
+    uint64_t digest = 0;
+    // Per-parse times: the median is the robust estimator of the parse cost
+    // (the mean is dominated by scheduler interference on shared machines).
+    std::vector<uint64_t> per_parse_ns;
+    per_parse_ns.reserve(static_cast<size_t>(inner));
+    for(unsigned long long i = 0; i < inner; ++i)
+    {
+        // Parsing filters the source in place. Restoration, digest calculation
+        // and handler destruction are deliberately outside the measured region.
+        std::memcpy(buf.data(), yaml.data(), yaml.size());
+        const auto begin = std::chrono::steady_clock::now();
+        Handler handler{cb};
+        c4::yml::ParseEngine<Handler> parser(&handler);
+        handler.reset(src);
+        parser.parse_in_place_ev("", src);
+        const auto finish = std::chrono::steady_clock::now();
+        const uint64_t this_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(finish - begin).count());
+        elapsed_ns += this_ns;
+        per_parse_ns.push_back(this_ns);
+        const uint64_t current = digest_ints(handler);
+        if(i != 0 && current != digest)
+        {
+            std::fprintf(stderr, "non-deterministic event digest at iteration %llu\n", i);
+            return 3;
+        }
+        digest = current;
+    }
+    std::sort(per_parse_ns.begin(), per_parse_ns.end());
+    const uint64_t median_ns = per_parse_ns[per_parse_ns.size() / 2];
+    // `ok <digest> <median-ns> <inner> <total-ns>`
+    std::printf("ok %016llx %llu %llu %llu\n", static_cast<unsigned long long>(digest),
+                static_cast<unsigned long long>(median_ns), inner,
+                static_cast<unsigned long long>(elapsed_ns));
+    return 0;
+}
+
 int filter_main(int argc, char **argv)
 {
     if(argc != 6)
@@ -260,9 +502,15 @@ int main(int argc, char **argv)
     if(argc >= 2 && std::string(argv[1]) == "filter")
         return filter_main(argc, argv);
 
+    if(argc >= 2 && std::string(argv[1]) == "events")
+        return events_main(argc, argv);
+
+    if(argc >= 2 && std::string(argv[1]) == "bench-ints")
+        return bench_ints_main(argc, argv);
+
     if(argc != 3 || std::string(argv[1]) != "emit")
     {
-        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n");
+        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events <hex-yaml>\n       oracle-cpp bench-ints <file> <inner>\n");
         return 2;
     }
     std::ifstream in(argv[2], std::ios::binary);

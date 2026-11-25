@@ -52,6 +52,21 @@ impl Node {
         &self.val
     }
 
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) fn ty_mut(&mut self) -> &mut NodeType {
+        &mut self.ty
+    }
+
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) fn key_mut(&mut self) -> &mut Scalar {
+        &mut self.key
+    }
+
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) fn val_mut(&mut self) -> &mut Scalar {
+        &mut self.val
+    }
+
     /// The parent, or `None` for the root (and for free-list nodes).
     pub fn parent(&self) -> Option<NodeId> {
         self.parent.into_option()

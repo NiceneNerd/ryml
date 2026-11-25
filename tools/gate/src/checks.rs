@@ -90,6 +90,91 @@ pub fn phase1() -> Res<()> {
     Ok(())
 }
 
+/// The Phase 2 gate: everything from Phase 1, plus the strict byte-identical
+/// parser differential against the recorded baseline, YAML test-suite event
+/// conformance and, when available, the live C++ oracle. The parser tests are
+/// `#[ignore]`d so that the earlier
+/// phase gates do not fail on later, deliberately unfinished parser slices.
+pub fn phase2() -> Res<()> {
+    phase1()?;
+    step("parser differential vs recorded C++ baseline");
+    run(
+        cargo(),
+        &[
+            "test",
+            "-p",
+            "ryml",
+            "--test",
+            "events_diff",
+            "parser_vs_baseline",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ],
+        &[],
+    )?;
+    step("YAML test-suite events (LF and CRLF)");
+    run(
+        cargo(),
+        &[
+            "test",
+            "-p",
+            "ryml",
+            "--test",
+            "yaml_suite",
+            "yaml_suite_events",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ],
+        &[],
+    )?;
+    let oracle = repo_root()?.join("build-oracle/oracle-cpp");
+    if oracle.is_file() {
+        step("parser differential vs live C++ oracle");
+        let Some(oracle_str) = oracle.to_str() else {
+            return Err("oracle path is not utf-8".to_string());
+        };
+        let oracle_str = oracle_str.to_string();
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "events_diff",
+                "parser_vs_live_oracle",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            &[("RYML_ORACLE_BIN", oracle_str.as_str())],
+        )?;
+        step("parser performance checkpoint (plan §9.3, slice 2)");
+        run(
+            cargo(),
+            &[
+                "run",
+                "--release",
+                "-p",
+                "microbench",
+                "--",
+                "parser-checkpoint",
+                oracle_str.as_str(),
+            ],
+            &[],
+        )?;
+    } else {
+        step("parser differential vs live C++ oracle (skipped: no build-oracle/oracle-cpp)");
+        step("parser performance checkpoint (skipped: no build-oracle/oracle-cpp)");
+    }
+    Ok(())
+}
+
 /// Run the Phase 1 microbenchmarks at a small size and fail if any T3/T1
 /// ratio exceeds the structural-slowdown smoke bound (1.5x). The formal
 /// D1 performance gates (5% geomean / 10% per-case vs C++) are Phase 7.
