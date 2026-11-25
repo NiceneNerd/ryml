@@ -53,11 +53,39 @@ pub fn phase0() -> Res<()> {
     Ok(())
 }
 
-/// The Phase 1 gate. Storage, tree, span and capacity-sweep checks run inside
-/// `cargo test`; the oracle filter differential and the microbenchmark checks
-/// join when those slices land (plan Phase 1, slices 5-7).
+/// The Phase 1 gate: everything from Phase 0, plus the live C++ filter
+/// differential when the oracle binary is available (the CI oracle job
+/// builds it into `build-oracle/`; locally, build it with
+/// `cmake -S tools/oracle-cpp -B build-oracle && cmake --build build-oracle`).
+/// The recorded-baseline comparison always runs inside `cargo test`.
 pub fn phase1() -> Res<()> {
-    phase0()
+    phase0()?;
+    let oracle = repo_root()?.join("build-oracle/oracle-cpp");
+    if oracle.is_file() {
+        step("filter differential vs live C++ oracle");
+        let Some(oracle_str) = oracle.to_str() else {
+            return Err("oracle path is not utf-8".to_string());
+        };
+        let oracle_str = oracle_str.to_string();
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "filter_diff",
+                "filter_vs_live_oracle",
+                "--",
+                "--exact",
+                "--nocapture",
+            ],
+            &[("RYML_ORACLE_BIN", oracle_str.as_str())],
+        )?;
+    } else {
+        step("filter differential vs live C++ oracle (skipped: no build-oracle/oracle-cpp)");
+    }
+    Ok(())
 }
 
 fn check_fmt() -> Res<()> {

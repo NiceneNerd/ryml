@@ -26,9 +26,9 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 1 — storage model and filters: S1-S4 landed** (2026-11-24) |
-| Last passing gate | `cargo run -p gate -- phase-1` — fmt, clippy and tests across `std` / `alloc` / no-alloc tiers, docs with `-D warnings`, empty dep graph, `forbid(unsafe_code)`, oracle pin, package readiness, smell scan (33 files clean), commit message |
-| Next | Phase 1 slices 5-7: filters + oracle `filter` differential, in-place filter processors, microbenchmarks + `gate phase-1` wiring of the differential |
+| Phase | **Phase 1 — storage model and filters: S1-S6 landed** (2026-11-24) |
+| Last passing gate | `cargo run -p gate -- phase-1` — everything below plus the **live C++ filter differential** (1012 cases x 4 modes, byte-exact incl. required-capacity and error parity) when `build-oracle/oracle-cpp` exists |
+| Next | Phase 1 slice 7: T1-vs-T3 microbenchmarks + gate wiring; then Phase 2 parser |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -52,9 +52,21 @@ unpublishing of the old crate.
 - `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `scan`,
   `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
-  Phase 0 smoke: `oracle-cpp emit <file.yaml>` (parse + re-emit). The
-  `filter`/`nodetype`/`events` modes arrive with Phase 1 slices 5-7 and
-  Phase 2.
+  Modes: `emit <file.yaml>` (parse + re-emit) and `filter <style> <ind>
+  <chomp> <hex-subject>` (all four filter modes; zero-capacity runs report
+  the required length; syntax errors longjmp to an `err` line; srcdst runs
+  carry 4 KiB guard slack because release-mode C++ `set_at` writes
+  unguarded). The `nodetype`/`events` modes land in Phase 2.
+- `crates/ryml/src/filter.rs` — the three processors (`SrcDst`,
+  `InplaceEnd`, `InplaceMid`) and the four style filters, ported line-by-line
+  from `filter_processor.hpp` + `parse_engine.def.hpp` (release-mode
+  semantics; invariants kept as comments). Public API:
+  `filter_{plain,squoted,dquoted,block_literal,block_folded}` (srcdst) and
+  `*_inplace` variants; failures are `FilterError::{Capacity,Syntax}`.
+- `fixtures/filter-cases/` — 1012-case deterministic corpus (`gen.py`)
+  + recorded oracle `baseline.txt`; `tests/filter_diff.rs` compares against
+  the baseline always and against a live oracle when `RYML_ORACLE_BIN` is
+  set (wired into `gate phase-1`).
 - `benches/corpus`, `benches/results` — vendored benchmark corpus and recorded
   C++ baselines (parse only; the C++ emit baseline is generated in Phase 7).
   Microbenchmarks (T1 vs T3) are Phase 1 slices 7.
@@ -102,6 +114,20 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 
 ## Log
 
+- 2026-11-24 — Phase 1 slices S5-S6 landed (filters + differential). The
+  three filter processors and all four style filters ported from C++;
+  differential over a 1012-case corpus (hand-written edge cases + seeded
+  fuzz over style-relevant alphabets) matches the C++ oracle byte-for-byte
+  in srcdst / in-place-end / in-place-mid modes, including required-length
+  reporting on zero capacity and error-vs-error on malformed subjects.
+  One transcription slip caught by the differential (`_filter_ws_...`
+  returns true after skipping to a line end). Oracle notes: standalone
+  filter errors are compared as err-vs-err (C++ position is
+  document-relative); srcdst oracle runs use guard slack for the unguarded
+  release-mode `set_at`. Scanner: backtick-quoted code references are no
+  longer scanned as prose identifiers; `tools/oracle-cpp/` excluded (C++
+  upstream names). `gate phase-1` runs the live differential when the
+  oracle binary is present.
 - 2026-11-24 — Phase 1 slices S1-S4 landed. Data model (`NodeId`, 12-byte
   `Span`/`Origin`, `NodeType` verbatim bits + parity table test, `Scalar`,
   96-byte `Node`), storage traits with `Vec` and fixed backends, `TreeCore`

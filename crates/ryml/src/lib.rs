@@ -52,6 +52,7 @@ extern crate std;
 extern crate std;
 
 mod error;
+pub mod filter;
 mod id;
 mod node;
 mod node_type;

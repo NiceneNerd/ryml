@@ -26,8 +26,9 @@ const SOURCE_BASENAMES: [&str; 3] = ["CMakeLists.txt", "Makefile", "Dockerfile"]
 const DOC_EXTS: [&str; 2] = ["md", "txt"];
 
 /// Path prefixes excluded from scanning: vendored third-party data, build
-/// output, the C++ submodule.
-const EXCLUDED: [&str; 7] = [
+/// output, the C++ submodule, and the C++ oracle (its identifiers are
+/// upstream API names, not ours).
+const EXCLUDED: [&str; 8] = [
     "ext/",
     "fixtures/",
     "benches/corpus/",
@@ -35,6 +36,7 @@ const EXCLUDED: [&str; 7] = [
     "target/",
     "fuzz/corpus/",
     "fuzz/artifacts/",
+    "tools/oracle-cpp/",
 ];
 
 /// Unicode blocks treated as emoji: miscellaneous symbols and pictographs,
@@ -175,13 +177,21 @@ pub fn scan_text(name: &str, text: &str, is_source: bool) -> Vec<String> {
                 }
             }
         }
-        for ident in identifiers(line) {
-            // Numeric literals are not names.
-            if ident.starts_with(|c: char| c.is_ascii_digit()) {
+        // Identifiers inside backticks are code references (e.g. a C++ name
+        // cited in a doc comment), not prose names: scan only the segments
+        // outside backticks.
+        for (seg_idx, seg) in line.split('`').enumerate() {
+            if seg_idx % 2 == 1 {
                 continue;
             }
-            if too_verbose(&ident) {
-                out.push(format!("{name}:{n}: over-verbose identifier: {ident}"));
+            for ident in identifiers(seg) {
+                // Numeric literals are not names.
+                if ident.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                if too_verbose(&ident) {
+                    out.push(format!("{name}:{n}: over-verbose identifier: {ident}"));
+                }
             }
         }
     }
