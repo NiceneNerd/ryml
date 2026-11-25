@@ -53,6 +53,7 @@
 #include <c4/yml/parse_engine.hpp>
 #include <c4/yml/event_handler_tree.hpp>
 #include <c4/yml/extra/event_handler_ints.hpp>
+#include <c4/yml/extra/ints_to_testsuite.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -289,6 +290,74 @@ int events_main(int argc, char **argv)
     return 0;
 }
 
+// Suite-format events for a batch of inputs: the YAML test-suite comparison
+// reference. Reads one hex-encoded YAML per line from <file> and prints
+// `=== <index>` followed by the test-suite event text, or `err <offset>
+// <line> <col>` when the parse failed.
+int suite_events_main(int argc, char **argv)
+{
+    if(argc != 3)
+    {
+        std::fprintf(stderr, "usage: oracle-cpp suite-events <hex-inputs-file>\n");
+        return 2;
+    }
+    std::ifstream in(argv[2]);
+    if(!in)
+    {
+        std::fprintf(stderr, "cannot open %s\n", argv[2]);
+        return 2;
+    }
+    using Handler = c4::yml::extra::ievt::EventHandlerInts<true>;
+    c4::yml::Callbacks cb;
+    cb.set_error_parse(error_parse_cb);
+    cb.set_error_basic(error_basic_cb);
+
+    std::string hex;
+    std::string out;
+    size_t index = 0;
+    while(std::getline(in, hex))
+    {
+        if(!hex.empty() && hex.back() == '\r')
+            hex.pop_back();
+        // An empty line is an empty source, not a skip: the batch is strictly
+        // positional.
+        bool ok = false;
+        const std::string yaml = decode_hex(hex, &ok);
+        if(!ok)
+        {
+            std::fprintf(stderr, "invalid hex subject on line %zu\n", index + 1);
+            return 2;
+        }
+        // Construct everything before setjmp so a longjmp cannot skip a
+        // destructor of an object initialized afterwards.
+        std::vector<char> buf(yaml.begin(), yaml.end());
+        Handler handler{cb};
+        c4::yml::ParseEngine<Handler> parser(&handler);
+        c4::substr src = c4::to_substr(buf);
+        std::printf("=== %zu\n", index);
+        if(setjmp(g_err_jmp) != 0)
+        {
+            if(g_err_is_basic)
+                return 3;
+            std::printf("err %zu %zu %zu\n", g_err_ymlloc.offset, g_err_ymlloc.line,
+                        g_err_ymlloc.col);
+            ++index;
+            continue;
+        }
+        handler.reset(src);
+        parser.parse_in_place_ev("", src);
+        const c4::yml::extra::ievt::Buffers b = handler.get_buffers();
+        out.clear();
+        c4::yml::extra::ievt::events_ints_to_testsuite(b.src, c4::to_csubstr(b.arena), b.evts.ptr,
+                                                       b.evts.len, &out);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        if(!out.empty() && out.back() != '\n')
+            std::fputc('\n', stdout);
+        ++index;
+    }
+    return 0;
+}
+
 // FNV-1a over an explicitly little-endian, length-delimited event dump. This
 // is a parity checksum, not a cryptographic hash; the fixed encoding keeps it
 // identical between the C++ oracle and the Rust checkpoint driver.
@@ -508,9 +577,12 @@ int main(int argc, char **argv)
     if(argc >= 2 && std::string(argv[1]) == "bench-ints")
         return bench_ints_main(argc, argv);
 
+    if(argc >= 2 && std::string(argv[1]) == "suite-events")
+        return suite_events_main(argc, argv);
+
     if(argc != 3 || std::string(argv[1]) != "emit")
     {
-        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events <hex-yaml>\n       oracle-cpp bench-ints <file> <inner>\n");
+        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events <hex-yaml>\n       oracle-cpp suite-events <hex-inputs-file>\n       oracle-cpp bench-ints <file> <inner>\n");
         return 2;
     }
     std::ifstream in(argv[2], std::ios::binary);

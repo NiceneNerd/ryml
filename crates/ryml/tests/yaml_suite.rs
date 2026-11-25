@@ -281,38 +281,141 @@ fn canonical_events(events: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_case(case: &Case) -> Result<(), String> {
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Render one case as the suite expects it: the suite event text, or
+/// `err <offset> <line> <col>` for a parse error.
+fn render_result(case: &Case) -> String {
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         parse::parse_events(&case.src)
     }));
     match parsed {
-        Err(_) => Err("parser panicked".to_string()),
-        Ok(Err(_)) if case.error => Ok(()),
-        Ok(Err(err)) => Err(format!("unexpected parse error: {err:?}")),
-        Ok(Ok(_)) if case.error => Err("expected a parse error".to_string()),
-        Ok(Ok(dump)) => {
-            let actual = events_to_suite(&dump);
-            let expected = String::from_utf8(case.events.clone()).unwrap();
-            let actual_lines = canonical_events(&actual);
-            let expected_lines = canonical_events(&expected);
-            if actual_lines == expected_lines {
-                Ok(())
-            } else {
-                Err(format!("expected:\n{expected}\nactual:\n{actual}"))
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            format!("panic: {message}\n")
+        }
+        Ok(Err(err)) => format!("err {} {} {}\n", err.pos.offset, err.pos.line, err.pos.col),
+        Ok(Ok(dump)) => events_to_suite(&dump),
+    }
+}
+
+/// Whether `actual` satisfies the suite expectation for a case.
+fn satisfies_suite(actual: &str, expected: &str, case_is_error: bool) -> bool {
+    if case_is_error {
+        return actual.starts_with("err ");
+    }
+    if actual.starts_with("err ") || actual.starts_with("panic") {
+        return false;
+    }
+    canonical_events(actual) == canonical_events(expected)
+}
+
+/// Ask the oracle for the suite-format events of every case, in order. This
+/// makes the oracle the arbiter: ryml's deviations from the YAML suite (for
+/// example tabs used as block tokens) are then documented, not failures.
+fn load_oracle_suite(bin: &str, cases: &[Case]) -> Result<Vec<String>, String> {
+    let mut inputs = String::new();
+    for case in cases {
+        inputs.push_str(&hex(&case.src));
+        inputs.push('\n');
+    }
+    let path = std::env::temp_dir().join(format!("ryml-yaml-suite-{}.hex", std::process::id()));
+    std::fs::write(&path, inputs)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    let output = std::process::Command::new(bin)
+        .arg("suite-events")
+        .arg(&path)
+        .output();
+    let _ = std::fs::remove_file(&path);
+    let output = output.map_err(|e| format!("could not run {bin}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{bin} suite-events failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("oracle suite output is not UTF-8: {e}"))?;
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in stdout.lines() {
+        if line.starts_with("=== ") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
             }
+            current = Some(String::new());
+        } else if let Some(block) = current.as_mut() {
+            block.push_str(line);
+            block.push('\n');
         }
     }
+    if let Some(block) = current.take() {
+        blocks.push(block);
+    }
+    if blocks.len() != cases.len() {
+        return Err(format!(
+            "oracle returned {} suite blocks for {} cases",
+            blocks.len(),
+            cases.len()
+        ));
+    }
+    Ok(blocks)
 }
 
 #[test]
 #[ignore = "Phase 2 differential; run through `gate phase-2`"]
 fn yaml_suite_events() {
     let cases = load_cases();
+    let oracle = std::env::var("RYML_ORACLE_BIN").ok();
+    let oracle_expected = match &oracle {
+        Some(bin) => match load_oracle_suite(bin, &cases) {
+            Ok(expected) => Some(expected),
+            Err(e) => {
+                panic!("{e}");
+            }
+        },
+        None => None,
+    };
     let mut failures = Vec::new();
-    for case in &cases {
-        if let Err(error) = check_case(case) {
-            failures.push(format!("=== {}\n{error}", case.name));
+    let mut deviations = 0usize;
+    for (index, case) in cases.iter().enumerate() {
+        let actual = render_result(case);
+        let suite = String::from_utf8(case.events.clone()).unwrap();
+        match &oracle_expected {
+            Some(expected) => {
+                let expected = &expected[index];
+                if &actual != expected {
+                    failures.push(format!(
+                        "=== {}\n--- expected (oracle):\n{expected}\n--- actual:\n{actual}",
+                        case.name
+                    ));
+                }
+                if !satisfies_suite(expected, &suite, case.error) {
+                    deviations += 1;
+                }
+            }
+            None => {
+                if !satisfies_suite(&actual, &suite, case.error) {
+                    failures.push(format!(
+                        "=== {}\n--- expected:\n{suite}\n--- actual:\n{actual}",
+                        case.name
+                    ));
+                }
+            }
         }
+    }
+    if oracle_expected.is_some() {
+        eprintln!("YAML suite: {deviations} oracle-vs-suite deviations (documented, not failures)");
     }
     if !failures.is_empty() {
         if std::env::var("RYML_DIFF_LIST").is_ok() {

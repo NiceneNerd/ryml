@@ -59,4 +59,4 @@ jobs:
       - name: smoke run
         run: ./build-oracle/oracle-cpp emit benches/corpus/scalar_plain_singleline.yml
       - name: full phase gate (needs the submodule for the pin check)
-        run: cargo run -p gate -- phase-0
+        run: cargo run -p gate -- phase-2

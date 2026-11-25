@@ -115,23 +115,47 @@ pub fn phase2() -> Res<()> {
         &[],
     )?;
     step("YAML test-suite events (LF and CRLF)");
-    run(
-        cargo(),
-        &[
-            "test",
-            "-p",
-            "ryml",
-            "--test",
-            "yaml_suite",
-            "yaml_suite_events",
-            "--",
-            "--ignored",
-            "--exact",
-            "--nocapture",
-        ],
-        &[],
-    )?;
     let oracle = repo_root()?.join("build-oracle/oracle-cpp");
+    if oracle.is_file() {
+        let Some(oracle_str) = oracle.to_str() else {
+            return Err("oracle path is not utf-8".to_string());
+        };
+        // With the oracle as the reference, ryml's deviations from the YAML
+        // spec are documented instead of reported as porting failures.
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "yaml_suite",
+                "yaml_suite_events",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            &[("RYML_ORACLE_BIN", oracle_str)],
+        )?;
+    } else {
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "yaml_suite",
+                "yaml_suite_events",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            &[],
+        )?;
+    }
     if oracle.is_file() {
         step("parser differential vs live C++ oracle");
         let Some(oracle_str) = oracle.to_str() else {

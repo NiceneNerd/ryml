@@ -10,5 +10,6 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../ext/rapidyaml
                  ${CMAKE_CURRENT_BINARY_DIR}/rapidyaml
                  EXCLUDE_FROM_ALL)
 
-add_executable(oracle-cpp main.cpp)
+add_executable(oracle-cpp main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ext/rapidyaml/src_extra/c4/yml/extra/ints_to_testsuite.cpp)
 target_link_libraries(oracle-cpp PRIVATE ryml::ryml)

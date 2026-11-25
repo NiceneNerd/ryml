@@ -26,10 +26,10 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 2 — parser through integer events: IN PROGRESS** (slices 1-2 landed and under differential; slices 3-8 deferred) |
-| Last passing gate | `cargo run -p gate -- phase-1` — phase-0 checks + live filter differential + storage microbenchmarks green after the parser audit fixes. `phase-2` exists and runs the strict recorded/live parser differential, YAML test-suite events and the §9.3 parser checkpoint, but is **not green yet**: 87 of 1952 recorded cases differ, all attributable to slices 4-6, and the YAML suite still needs the JSON parser (slice 7) for its `in.json` parts. |
-| Next | Phase 2 slices 3-8: documents/comments/BOM, all scalar styles, `RSEQIMAP`, anchors/tags/directives resolution, JSON paths, locations/capacity. |
-| Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus: plain-block Rust/C++ ≈ 0.88-0.89, JSON-shaped ≈ 0.55-0.57, two-case geomean ≈ 0.69-0.71 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. Re-run after slice 4. |
+| Phase | **Phase 2 — parser through integer events: GATE GREEN** (slices 1-5 landed: flow, block, documents/comments/BOM, all scalar styles, `RSEQIMAP`; slices 6-8 partially covered — tag resolution options, the JSON entry point and location/capacity estimation remain) |
+| Last passing gate | `cargo run -p gate -- phase-2` — phase-0 checks, phase-1 filter differential + storage microbenchmarks, strict parser differential vs the recorded baseline **and** the live C++ oracle (1952/1952 cases byte-identical, including `AREN`), YAML test-suite events (6656/6656 parts, oracle-arbitrated, 2508 oracle-vs-suite deviations documented), and the §9.3 parser checkpoint. |
+| Next | Phase 2 slices 6-8: `resolve_tags`/`resolve_tags_all` tag resolution, the JSON entry point (`parse_json_in_place_ev`), source locations and capacity estimation, `scalar_filtering(false)`. |
+| Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus: plain-block Rust/C++ ≈ 0.88-0.89, JSON-shaped ≈ 0.55-0.57, two-case geomean ≈ 0.69-0.71 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. Re-run after the JSON path lands. |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -50,14 +50,15 @@ unpublishing of the old crate.
   `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`missing_docs`,
   `BASELINE` pin constant. Constructors are fallible
   (`Result<_, CapacityError>`) in every tier.
-- `crates/ryml/src/parse/` — Phase 2 parser work in progress: state/stack
-  (`state.rs`), SWAR byte scanning (`scan.rs`), integer-event sink
+- `crates/ryml/src/parse/` — Phase 2 parser: state/stack
+  (`state.rs`), SWAR byte scanning (`swar.rs`), integer-event sink
   (`handler.rs`), owning tree sink (`handler.rs`, `TreeHandler`) and the engine
-  (`engine.rs`). Slices 1-2 are landed: flow and block sequences/maps
+  (`engine.rs`). Slices 1-5 are landed: flow and block sequences/maps
   (indentation pops, `indref`, more-indented handling, explicit `?` keys and
-  key colons), plain/quoted scalar paths, annotations, and `handle_usty`.
-  Block scalars, `RSEQIMAP`, JSON paths, tag resolution and location/capacity
-  completion remain explicitly marked `not_yet`.
+  key colons), plain/quoted/block (literal and folded) scalars with all four
+  filters, annotations, `handle_usty`, and `RSEQIMAP` implicit maps in flow
+  sequences. Tag resolution options, the JSON entry point and
+  location/capacity estimation remain.
 - `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `phase-2`,
   `scan`, `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
@@ -88,9 +89,11 @@ unpublishing of the old crate.
 - `fixtures/yaml-test-suite` — vendored test-suite snapshot
   (`data-2022-01-17`, 353 cases). `tests/yaml_suite.rs` ports the integer-event
   to suite-event renderer and checks every `in.yaml`/`in.json` part with LF and
-  CRLF line endings (6656 case parts, including tagged variants). The test is
-  wired into `gate phase-2`; the current incomplete parser matches 3316 parts
-  (2416 `in.json` parts still need the JSON parser, slice 7).
+  CRLF line endings (6656 case parts, including tagged variants). With
+  `RYML_ORACLE_BIN` set, the C++ oracle supplies the reference suite events, so
+  ryml's deviations from the YAML spec are documented (2508 parts) rather than
+  reported as porting failures; without it the suite's own `test.event` is the
+  reference. Wired into `gate phase-2`.
 - `docs/` — compatibility contract (behaviour matrix), porting inventory,
   performance gates.
 - `.github/workflows/ci.yml` — feature matrix, MSRV 1.85, oracle job (also

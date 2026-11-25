@@ -182,6 +182,18 @@ pub struct ScannedScalar {
     pub needs_filter: bool,
 }
 
+/// A scanned block scalar: the raw block (full lines, line breaks included),
+/// the content indentation and the chomping indicator (C++ `ScannedBlock`).
+#[derive(Clone, Copy, Debug)]
+pub struct ScannedBlock {
+    /// The raw block: full lines, including line breaks.
+    pub scalar: Sub,
+    /// The indentation of the block content.
+    pub indentation: usize,
+    /// The chomping indicator.
+    pub chomp: Chomp,
+}
+
 /// The outcome of a block-container state step: either restart the state
 /// machine (the C++ `goto ..._again` edge) or finish the container (the C++
 /// `goto ..._finish` edge).
@@ -1679,6 +1691,91 @@ impl<'a, H: EventSink> Parser<'a, H> {
         }
     }
 
+    /// `_filter_scalar_literal`: in-place filtering; when clip mode needs one
+    /// more byte for the trailing newline the scalar shifts left by one.
+    fn filter_scalar_literal(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        let len = sb.scalar.len;
+        let buf = &mut self.src[sb.scalar.off..sb.scalar.off + len];
+        match filter::filter_block_literal_inplace(buf, len, len, sb.indentation, sb.chomp) {
+            Ok(w) => Ok(Span::source(sb.scalar.off as u32, w as u32)),
+            Err(_) => {
+                // C++ only allows this when a single newline is added (clip
+                // mode); release-mode C++ calls the shift regardless.
+                self.shift_left_add_nl(sb.scalar)
+            }
+        }
+    }
+
+    /// `_filter_scalar_folded`: as the literal variant.
+    fn filter_scalar_folded(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        let len = sb.scalar.len;
+        let buf = &mut self.src[sb.scalar.off..sb.scalar.off + len];
+        match filter::filter_block_folded_inplace(buf, len, len, sb.indentation, sb.chomp) {
+            Ok(w) => Ok(Span::source(sb.scalar.off as u32, w as u32)),
+            Err(_) => self.shift_left_add_nl(sb.scalar),
+        }
+    }
+
+    /// `_shift_left_add_nl`.
+    fn shift_left_add_nl(&mut self, s: Sub) -> Result<Span, ParseError> {
+        if s.off > 0 {
+            // C++ asserts s is a sub of the buffer
+            if s.len > 0 {
+                self.src.copy_within(s.off..s.off + s.len, s.off - 1);
+            }
+            self.src[s.off - 1 + s.len] = b'\n';
+            Ok(Span::source((s.off - 1) as u32, (s.len + 1) as u32))
+        } else {
+            let dst = self.handler.alloc_arena(s.len + 1).map_err(|e| {
+                let _ = e;
+                self.err("arena capacity exceeded")
+            })?;
+            let start = dst.start() as usize;
+            {
+                let arena = self.handler.arena_mut();
+                arena[start..start + s.len].copy_from_slice(&self.src[s.off..s.off + s.len]);
+                arena[start + s.len] = b'\n';
+            }
+            Ok(Span::arena(dst.start(), (s.len + 1) as u32))
+        }
+    }
+
+    fn filter_key_literal(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        if self.opts.scalar_filtering_enabled() {
+            self.filter_scalar_literal(sb)
+        } else {
+            self.handler.mark_key_scalar_unfiltered();
+            Ok(source_span(sb.scalar))
+        }
+    }
+
+    fn filter_val_literal(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        if self.opts.scalar_filtering_enabled() {
+            self.filter_scalar_literal(sb)
+        } else {
+            self.handler.mark_val_scalar_unfiltered();
+            Ok(source_span(sb.scalar))
+        }
+    }
+
+    fn filter_key_folded(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        if self.opts.scalar_filtering_enabled() {
+            self.filter_scalar_folded(sb)
+        } else {
+            self.handler.mark_key_scalar_unfiltered();
+            Ok(source_span(sb.scalar))
+        }
+    }
+
+    fn filter_val_folded(&mut self, sb: ScannedBlock) -> Result<Span, ParseError> {
+        if self.opts.scalar_filtering_enabled() {
+            self.filter_scalar_folded(sb)
+        } else {
+            self.handler.mark_val_scalar_unfiltered();
+            Ok(source_span(sb.scalar))
+        }
+    }
+
     // -----------------------------------------------------------------------
     // scalar scanners
     // -----------------------------------------------------------------------
@@ -2076,6 +2173,200 @@ impl<'a, H: EventSink> Parser<'a, H> {
         }))
     }
 
+    /// `_scan_block`: scan a literal (`|`) or folded (`>`) block scalar,
+    /// including its indentation and chomping indicators.
+    ///
+    /// The raw block spans whole lines (line breaks included); the style
+    /// filter later strips the indentation and applies the chomping.
+    fn scan_block(&mut self, indref: usize) -> Result<ScannedBlock, ParseError> {
+        // C++ asserts indref != npos and rem begins with '|' or '>'.
+        let s = self.cur().line_contents.rem;
+        let mut chomp = Chomp::Clip; // default to clip unless + or - are used
+        let mut indentation = NPOS; // find out from the content if not given
+        if s.len > 1 {
+            let t = s.sub(1);
+            // the indicators can only be followed by whitespace, optionally
+            // followed by a comment
+            {
+                let indicators_end = t.first_not_of(self.src, "0123456789+-");
+                if indicators_end != NPOS {
+                    let after = t.sub(indicators_end);
+                    let trimmed = after.triml(self.src, " \t");
+                    if trimmed.len > 0
+                        && (self.src[trimmed.off] != b'#' || trimmed.off == after.off)
+                    {
+                        return Err(self.err("parse error: invalid token"));
+                    }
+                }
+            }
+            let mut t = t;
+            let mut pos = t.first_of(self.src, "-+");
+            if pos != NPOS {
+                match self.src[t.off + pos] {
+                    b'-' => chomp = Chomp::Strip,
+                    b'+' => chomp = Chomp::Keep,
+                    _ => {}
+                }
+                t = if pos == 0 { t.sub(1) } else { t.first(pos) };
+            }
+            // from here to the end, only digits are considered
+            pos = t.first_not_of(self.src, "0123456789");
+            let rest = t.first(pos);
+            if !rest.is_empty() {
+                if rest.len > 1 {
+                    return Err(self.err("parse error: invalid indentation"));
+                }
+                // C++ `c4::atou` on the single digit
+                let digit = self.src[rest.off];
+                if !digit.is_ascii_digit() {
+                    return Err(self.err("parse error: could not read indentation as decimal"));
+                }
+                indentation = usize::from(digit - b'0');
+                if indentation == 0 {
+                    return Err(self.err("parse error: null indentation"));
+                }
+                indentation += self.cur().indref;
+            } else {
+                let rest = t.triml(self.src, " \t");
+                if rest.len > 0 && (self.src[rest.off] != b'#' || self.src[t.off] == b'#') {
+                    return Err(self.err("parse error: invalid token"));
+                }
+            }
+        }
+
+        // finish the current line
+        let spec_len = s.len;
+        self.line_progressed(spec_len);
+        self.line_ended();
+        self.scan_line();
+
+        // start with a zero-length block, already pointing at the right place
+        let start = self.cur().pos.offset;
+        let mut raw_len = 0usize;
+
+        // read every full line into the raw block. When no explicit
+        // indentation was given, pick it from the first non-empty line.
+        let mut num_lines = 0usize;
+        let mut provisional = NPOS;
+        while !self.finished_file() {
+            // peek the next line, but do not advance immediately
+            let lc = {
+                let buf: &[u8] = &self.src[..];
+                let mut lc = LineContents::default();
+                lc.reset_with_next_line(buf, self.cur().pos.offset);
+                lc
+            };
+            // evaluate termination conditions
+            if indentation != NPOS {
+                // stop when the line is deindented and not empty
+                if lc.indentation < indentation && !lc.rem.trim(self.src, " \t").is_empty() {
+                    if raw_len == 0 {
+                        // was empty, undo next line
+                        self.line_ended_undo();
+                    }
+                    break;
+                } else if indentation == 0 && self.is_doc_token(lc.rem) {
+                    break;
+                }
+            } else {
+                let fns = lc.rem.first_not_of(self.src, " ");
+                if fns != NPOS {
+                    // non-empty line
+                    if self.src[lc.full.off] == b'\t' {
+                        return Err(self.err("parse error"));
+                    }
+                    if lc.indentation == 0 && self.is_doc_token(lc.rem) {
+                        // stop: doc token before any content
+                        if raw_len == 0 {
+                            self.line_ended_undo();
+                        }
+                        break;
+                    }
+                    if provisional == NPOS {
+                        if lc.indentation < indref {
+                            // block terminated
+                            if raw_len == 0 {
+                                self.line_ended_undo();
+                            }
+                            break;
+                        } else if lc.indentation == self.cur().indref
+                            && self.has_any(Flags::RSEQ | Flags::RMAP)
+                        {
+                            // block terminated: reading a container
+                            break;
+                        }
+                        // set the indentation reference from this line
+                        indentation = lc.indentation;
+                    } else if lc.indentation >= provisional {
+                        // set the reference from the provisional indentation
+                        indentation = lc.indentation;
+                    } else {
+                        if lc.indentation >= indref {
+                            return Err(self.err(
+                                "parse error: first non-empty block line should have at least the original indentation",
+                            ));
+                        }
+                        break;
+                    }
+                } else {
+                    // empty line
+                    if provisional != NPOS {
+                        if lc.rem.len >= provisional {
+                            provisional = lc.rem.len;
+                        }
+                    } else {
+                        provisional = if lc.indentation != 0 {
+                            lc.indentation
+                        } else {
+                            usize::from(self.has_any(Flags::RSEQ | Flags::RVAL))
+                        };
+                        if provisional == NPOS {
+                            provisional = if lc.rem.len != 0 {
+                                lc.rem.len
+                            } else {
+                                usize::from(self.has_any(Flags::RSEQ | Flags::RVAL))
+                            };
+                        }
+                        if provisional < indref {
+                            provisional = indref;
+                        }
+                    }
+                }
+            }
+            // advance now that we know the block scalar continues
+            self.curr().line_contents = lc;
+            raw_len += lc.full.len;
+            let rem_len = lc.rem.len;
+            self.line_progressed(rem_len);
+            self.line_ended();
+            num_lines += 1;
+        }
+
+        if indentation == NPOS {
+            indentation = provisional;
+        }
+        if num_lines != 0 {
+            self.line_ended_undo();
+        }
+        Ok(ScannedBlock {
+            scalar: Sub::new(start, raw_len),
+            indentation,
+            chomp,
+        })
+    }
+
+    /// `_line_ended_undo`: step back over a line end.
+    fn line_ended_undo(&mut self) {
+        // C++ asserts pos.col == 1, pos.line > 0, and offset >= delta
+        let c = self.curr();
+        let delta = c.line_contents.full.len - c.line_contents.num_cols;
+        c.pos.offset -= delta;
+        c.pos.line -= 1;
+        c.pos.col = c.line_contents.num_cols + 1;
+        // don't forget to undo also the changes to the remainder of the line
+        c.line_contents.rem = Sub::new(c.pos.offset, 0);
+    }
+
     fn scan_scalar_squot(&mut self) -> Result<ScannedScalar, ParseError> {
         // C++ asserts _buf_rem begins with '\''.
         self.line_progressed(1); // advance over the opening quote
@@ -2229,6 +2520,189 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
         }
         Ok(())
+    }
+
+    /// `_handle_seq_imap`: the implicit-map element of a flow sequence, e.g.
+    /// `[a: b, c: d]`. The map events are retrofitted by the handler.
+    fn handle_seq_imap(&mut self) -> Result<(), ParseError> {
+        loop {
+            // C++ asserts RSEQIMAP, !RKEY, one of RVAL|RNXT|QMRK|RKCL, and
+            // that the stack has at least three entries.
+            self.handle_flow_skip_whitespace();
+            if self.cur().line_contents.rem.len == 0 {
+                self.flow_again("parse error")?;
+                continue;
+            }
+            if self.has_any(Flags::RVAL) {
+                let first = self.src[self.cur().line_contents.rem.off];
+                match first {
+                    b'\'' => {
+                        let sc = self.scan_scalar_squot()?;
+                        let filtered = self.filter_val_squot(sc)?;
+                        self.annotate_val()?;
+                        self.handler.set_val_scalar_squoted(filtered);
+                        self.end_map_flow()?;
+                        return Ok(());
+                    }
+                    b'"' => {
+                        let sc = self.scan_scalar_dquot()?;
+                        let filtered = self.filter_val_dquot(sc)?;
+                        self.annotate_val()?;
+                        self.handler.set_val_scalar_dquoted(filtered);
+                        self.end_map_flow()?;
+                        return Ok(());
+                    }
+                    _ => {
+                        if let Some(sc) = self.scan_plain_map()? {
+                            let indref = self.cur().indref;
+                            let filtered = self.filter_val_plain(sc, indref)?;
+                            self.annotate_val()?;
+                            self.handler.set_val_scalar_plain(filtered);
+                            self.end_map_flow()?;
+                            return Ok(());
+                        }
+                        match first {
+                            b'[' => {
+                                self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                                self.annotate_val()?;
+                                self.handler.begin_seq_val_flow()?;
+                                self.addrem_flags(Flags::RVAL, Flags::RNXT | Flags::RSEQIMAP);
+                                let ind = self.parent_ref().indref;
+                                self.set_indentation(ind);
+                                self.line_progressed(1);
+                                return Ok(());
+                            }
+                            b'{' => {
+                                self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                                self.annotate_val()?;
+                                self.handler.begin_map_val_flow()?;
+                                self.addrem_flags(
+                                    Flags::RMAP | Flags::RKEY,
+                                    Flags::RSEQ | Flags::RVAL | Flags::RSEQIMAP | Flags::RNXT,
+                                );
+                                let ind = self.parent_ref().indref;
+                                self.set_indentation(ind);
+                                self.line_progressed(1);
+                                return Ok(());
+                            }
+                            b',' | b']' => {
+                                // finish without a value
+                                self.annotate_val()?;
+                                self.handler.set_val_empty();
+                                self.end_map_flow()?;
+                                return Ok(());
+                            }
+                            b'*' => {
+                                let r = self.scan_ref_seq();
+                                self.handle_valref(r)?;
+                                self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                            }
+                            b'&' => {
+                                let a = self.scan_anchor();
+                                self.add_annotation_basic(false, a)?;
+                            }
+                            b'!' => {
+                                let t = self.scan_tag()?;
+                                self.add_annotation_basic(true, t)?;
+                            }
+                            _ => return Err(self.err("parse error")),
+                        }
+                    }
+                }
+            } else if self.has_any(Flags::RNXT) {
+                let first = self.src[self.cur().line_contents.rem.off];
+                if first == b',' || first == b']' {
+                    // we may get here because a map or a seq started and we
+                    // return later
+                    self.end_map_flow()?;
+                    return Ok(());
+                }
+                return Err(self.err("parse error"));
+            } else if self.has_any(Flags::QMRK) {
+                let first = self.src[self.cur().line_contents.rem.off];
+                match first {
+                    b'\'' => {
+                        let sc = self.scan_scalar_squot()?;
+                        let filtered = self.filter_key_squot(sc)?;
+                        self.handler.set_key_scalar_squoted(filtered);
+                        self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                    }
+                    b'"' => {
+                        let sc = self.scan_scalar_dquot()?;
+                        let filtered = self.filter_key_dquot(sc)?;
+                        self.handler.set_key_scalar_dquoted(filtered);
+                        self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                    }
+                    _ => {
+                        if let Some(sc) = self.scan_plain_map()? {
+                            let indref = self.cur().indref;
+                            let filtered = self.filter_key_plain(sc, indref)?;
+                            self.handler.set_key_scalar_plain(filtered);
+                            self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                        } else {
+                            match first {
+                                b'[' => {
+                                    self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                                    self.handler.begin_seq_key_flow()?;
+                                    self.addrem_flags(
+                                        Flags::RSEQ | Flags::RVAL,
+                                        Flags::RKCL | Flags::RSEQIMAP,
+                                    );
+                                    let ind = self.parent_ref().indref;
+                                    self.set_indentation(ind);
+                                    self.line_progressed(1);
+                                    return Ok(());
+                                }
+                                b'{' => {
+                                    self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                                    self.handler.begin_map_key_flow()?;
+                                    self.addrem_flags(
+                                        Flags::RMAP | Flags::RKEY,
+                                        Flags::RSEQ | Flags::RKCL | Flags::RSEQIMAP,
+                                    );
+                                    let ind = self.parent_ref().indref;
+                                    self.set_indentation(ind);
+                                    self.line_progressed(1);
+                                    return Ok(());
+                                }
+                                b',' | b']' => {
+                                    // finish without a key
+                                    self.handler.set_key_empty();
+                                    self.handler.set_val_empty();
+                                    self.end_map_flow()?;
+                                    return Ok(());
+                                }
+                                b'&' => {
+                                    let a = self.scan_anchor();
+                                    self.handler.set_key_anchor(a);
+                                }
+                                b'*' => {
+                                    let r = self.scan_ref_seq();
+                                    self.handle_keyref(r)?;
+                                    self.addrem_flags(Flags::RKCL, Flags::QMRK);
+                                }
+                                _ => return Err(self.err("parse error")),
+                            }
+                        }
+                    }
+                }
+            } else if self.has_any(Flags::RKCL) {
+                let first = self.src[self.cur().line_contents.rem.off];
+                if first == b':' {
+                    self.addrem_flags(Flags::RVAL, Flags::RKCL);
+                    self.line_progressed(1);
+                } else if first == b',' || first == b']' {
+                    // finish without a value
+                    self.handler.set_val_empty();
+                    self.end_map_flow()?;
+                    return Ok(());
+                } else {
+                    return Err(self.err("parse error"));
+                }
+            } else {
+                return Err(self.err("parse error"));
+            }
+        }
     }
 
     fn handle_seq_flow(&mut self) -> Result<(), ParseError> {
@@ -3039,8 +3513,19 @@ impl<'a, H: EventSink> Parser<'a, H> {
             let startscalar = self.cur().pos.offset;
             let startline = self.cur().pos.line;
             match first {
-                b'|' | b'>' => {
-                    return Err(self.not_yet("block scalars (slice 4)"));
+                b'|' => {
+                    self.handle_unk_begin_doc()?;
+                    let sb = self.scan_block(startindent)?;
+                    self.annotate_val()?;
+                    let filtered = self.filter_val_literal(sb)?;
+                    self.handler.set_val_scalar_literal(filtered);
+                }
+                b'>' => {
+                    self.handle_unk_begin_doc()?;
+                    let sb = self.scan_block(startindent)?;
+                    self.annotate_val()?;
+                    let filtered = self.filter_val_folded(sb)?;
+                    self.handler.set_val_scalar_folded(filtered);
                 }
                 b'\'' => {
                     self.handle_unk_begin_doc()?;
@@ -3151,9 +3636,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
     // slices still to land
     // -----------------------------------------------------------------------
 
-    fn handle_seq_imap(&mut self) -> Result<(), ParseError> {
-        Err(self.not_yet("RSEQIMAP (slice 5)"))
-    }
     fn handle_seq_block(&mut self) -> Result<(), ParseError> {
         loop {
             'step: {
@@ -3237,8 +3719,20 @@ impl<'a, H: EventSink> Parser<'a, H> {
                             self.maybe_skip_whitespace_tokens();
                             return Ok(());
                         }
-                    } else if first == b'|' || first == b'>' {
-                        return Err(self.not_yet("block scalars (slice 4)"));
+                    } else if first == b'|' {
+                        let ind = self.cur().indref + 1;
+                        let sb = self.scan_block(ind)?;
+                        self.annotate_val()?;
+                        let filtered = self.filter_val_literal(sb)?;
+                        self.handler.set_val_scalar_literal(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                    } else if first == b'>' {
+                        let ind = self.cur().indref + 1;
+                        let sb = self.scan_block(ind)?;
+                        self.annotate_val()?;
+                        let filtered = self.filter_val_folded(sb)?;
+                        self.handler.set_val_scalar_folded(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
                     } else if let Some(sc) = self.scan_scalar_plain_seq()? {
                         if !self.maybe_scan_following_colon() {
                             self.annotate_val()?;
@@ -3738,8 +4232,20 @@ impl<'a, H: EventSink> Parser<'a, H> {
                 self.maybe_skip_whitespace_tokens();
                 self.addrem_flags(Flags::RVAL, Flags::RNXT);
             }
-        } else if first == b'|' || first == b'>' {
-            return Err(self.not_yet("block scalars (slice 4)"));
+        } else if first == b'|' {
+            let ind = self.cur().indref + 1;
+            let sb = self.scan_block(ind)?;
+            self.annotate_val()?;
+            let filtered = self.filter_val_literal(sb)?;
+            self.handler.set_val_scalar_literal(filtered);
+            self.addrem_flags(Flags::RNXT, Flags::RVAL);
+        } else if first == b'>' {
+            let ind = self.cur().indref + 1;
+            let sb = self.scan_block(ind)?;
+            self.annotate_val()?;
+            let filtered = self.filter_val_folded(sb)?;
+            self.handler.set_val_scalar_folded(filtered);
+            self.addrem_flags(Flags::RNXT, Flags::RVAL);
         } else if let Some(sc) = self.scan_scalar_plain_map()? {
             if !self.maybe_scan_following_colon() {
                 self.annotate_val()?;
@@ -3979,8 +4485,21 @@ impl<'a, H: EventSink> Parser<'a, H> {
                 self.set_indentation(startindent);
                 self.addrem_flags(Flags::RVAL, Flags::RKCL);
             }
-        } else if first == b'|' || first == b'>' {
-            return Err(self.not_yet("block scalars (slice 4)"));
+        } else if first == b'|' {
+            // block scalars can only appear as keys in QMRK scope
+            let ind = self.cur().indref + 1;
+            let sb = self.scan_block(ind)?;
+            let filtered = self.filter_key_literal(sb)?;
+            self.annotate_key()?;
+            self.handler.set_key_scalar_literal(filtered);
+            self.addrem_flags(Flags::RKCL, Flags::QMRK);
+        } else if first == b'>' {
+            let ind = self.cur().indref + 1;
+            let sb = self.scan_block(ind)?;
+            let filtered = self.filter_key_folded(sb)?;
+            self.annotate_key()?;
+            self.handler.set_key_scalar_folded(filtered);
+            self.addrem_flags(Flags::RKCL, Flags::QMRK);
         } else if let Some(sc) = self.scan_scalar_plain_map()? {
             let ind = self.cur().indref;
             let filtered = self.filter_key_plain(sc, ind)?;
@@ -4497,8 +5016,18 @@ impl<'a, H: EventSink> Parser<'a, H> {
                         );
                         self.maybe_skip_whitespace_tokens();
                     }
-                } else if first == b'|' || first == b'>' {
-                    return Err(self.not_yet("block scalars (slice 4)"));
+                } else if first == b'|' {
+                    let sb = self.scan_block(startindent)?;
+                    self.annotate_val()?;
+                    let filtered = self.filter_val_literal(sb)?;
+                    self.handler.set_val_scalar_literal(filtered);
+                    self.end_stream()?;
+                } else if first == b'>' {
+                    let sb = self.scan_block(startindent)?;
+                    self.annotate_val()?;
+                    let filtered = self.filter_val_folded(sb)?;
+                    self.handler.set_val_scalar_folded(filtered);
+                    self.end_stream()?;
                 } else if let Some(sc) = self.scan_scalar_plain_unk()? {
                     if !self.maybe_scan_following_colon() {
                         self.annotate_val()?;
