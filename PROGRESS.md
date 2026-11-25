@@ -132,7 +132,40 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 3. Update this ledger when a gate passes: set the phase, the last passing
    gate, and any open regressions.
 
+Next up (Phase 2 residue, in order):
+- Slice 6 remainder: retain tag directives per document in the event sink
+  (currently only counted) and port `TagDirectives::resolve` +
+  `_resolve_tag` (`is_custom_tag`, `to_tag`/`from_tag_long`,
+  `transform_tag`, `TagCache`) so `ParserOptions::resolve_tags` /
+  `resolve_tags_all` stop being no-ops.
+- Slice 7: `parse_json_in_place_ev` (`_handle_seq_json`, `_handle_map_json`,
+  `_handle_unk_json`) plus the public `parse_json*` entry points, and a
+  `json` mode in the oracle differential.
+- Slice 8: capacity estimation (`estimate_capacity`), source locations on the
+  public tree API, and a `scalar_filtering(false)` differential variant.
+Then Phase 3 (tree handler + tree API).
+
 ## Log
+
+- 2026-11-25 — Phase 2 slices 1-5 landed; **phase-2 gate green**. Parser
+  engine (flow + block sequences/maps with indentation pops/`indref`/
+  more-indented handling, `?` keys, key colons, indentless seqs), all scalar
+  styles (plain/single/double/literal/folded with the full filter set),
+  documents/comments/BOM, annotations, `handle_usty`, and `RSEQIMAP` implicit
+  maps in flow sequences. Strict integer-event differential: **1952/1952**
+  against both the recorded baseline and the live C++ oracle. YAML suite: the
+  oracle gains `suite-events <hex-inputs-file>` and the harness uses it as the
+  reference, so ryml's spec deviations are documented rather than failures:
+  **6656/6656** parts match, 2508 oracle-vs-suite deviations recorded.
+  §9.3 slice-2 checkpoint passes with margin: plain-block 0.88-0.89,
+  JSON-shaped 0.55-0.57, geomean 0.69-0.71 (limits 1.10 / 1.0526); the
+  checkpoint now spawns both sides as fresh processes and compares per-parse
+  medians, because the old in-process Rust timing was systematically
+  penalised by thermal/frequency effects on a shared machine. Performance
+  work: SWAR byte scanning (`swar.rs`) for line splitting, quoted scalars,
+  plain-scalar tokens and filter runs; scanner/filter loops no longer pay a
+  bounds check per byte. `gate phase-2` runs end to end and CI's oracle job
+  now runs it.
 
 - 2026-11-25 — Phase 2 parser audit fixes. Corrected parser state pushes to
   clone the current state (`push_top` parity), fixed implicit-map graft move
