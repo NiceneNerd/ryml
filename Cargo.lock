@@ -7,5 +7,12 @@ name = "gate"
 version = "0.0.0"
 
 [[package]]
+name = "microbench"
+version = "0.0.0"
+dependencies = [
+ "ryml",
+]
+
+[[package]]
 name = "ryml"
 version = "0.4.0"

@@ -85,6 +85,37 @@ pub fn phase1() -> Res<()> {
     } else {
         step("filter differential vs live C++ oracle (skipped: no build-oracle/oracle-cpp)");
     }
+    step("storage microbenchmarks (T1 vs T3)");
+    check_microbench()?;
+    Ok(())
+}
+
+/// Run the Phase 1 microbenchmarks at a small size and fail if any T3/T1
+/// ratio exceeds the structural-slowdown smoke bound (1.5x). The formal
+/// D1 performance gates (5% geomean / 10% per-case vs C++) are Phase 7.
+fn check_microbench() -> Res<()> {
+    let out = run(
+        cargo(),
+        &["run", "-p", "microbench", "--release", "-q"],
+        &[("MICROBENCH_NODES", "20000"), ("MICROBENCH_ITERS", "7")],
+    )?;
+    const BOUND: f64 = 1.5;
+    for line in out.lines() {
+        if let Some(pos) = line.rfind("ratio") {
+            let ratio_str = line[pos + "ratio".len()..].trim();
+            let ratio: f64 = ratio_str
+                .parse()
+                .map_err(|_| format!("cannot parse microbench ratio in line: {line}"))?;
+            if ratio > BOUND {
+                return Err(format!(
+                    "microbench T3/T1 ratio {ratio} exceeds smoke bound {BOUND}: {line}"
+                ));
+            }
+        }
+    }
+    if !out.contains("done") {
+        return Err("microbench did not complete".to_string());
+    }
     Ok(())
 }
 

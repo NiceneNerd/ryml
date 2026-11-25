@@ -26,9 +26,9 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 1 — storage model and filters: S1-S6 landed** (2026-11-24) |
-| Last passing gate | `cargo run -p gate -- phase-1` — everything below plus the **live C++ filter differential** (1012 cases x 4 modes, byte-exact incl. required-capacity and error parity) when `build-oracle/oracle-cpp` exists |
-| Next | Phase 1 slice 7: T1-vs-T3 microbenchmarks + gate wiring; then Phase 2 parser |
+| Phase | **Phase 1 — storage model and filters: COMPLETE (S1-S7)** (2026-11-24) |
+| Last passing gate | `cargo run -p gate -- phase-1` — phase-0 checks + **live C++ filter differential** (1012 cases x 4 modes, byte-exact incl. required-capacity and error parity, when `build-oracle/oracle-cpp` exists) + T1-vs-T3 storage microbenchmarks (smoke bound 1.5x; measured build ~0.95-1.08x, traversal ~1.01x, arena ~0.85x) |
+| Next | Phase 2 — parser through integer events (slices: flow collections + minimal tree handler, block collections/indentation, docs/streams/comments/BOM, all scalar styles via the landed filters) |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -114,6 +114,13 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 
 ## Log
 
+- 2026-11-24 — Phase 1 slice S7 landed; **Phase 1 gate green**. `tools/microbench`
+  (hand-rolled Instant + black_box, zero deps, `#![forbid(unsafe_code)]`): span
+  resolve ~0.7 ns, filters 1.4-4.2 ns/byte, SWAR first_of ~0.1 ns/MiB, tree
+  build/traverse and arena alloc measured steady-state for T1 vs T3 — ratios
+  build 0.94-1.08, traversal ~1.01, arena ~0.85 (no structural slowdown; D5
+  smoke bound 1.5 enforced by `gate phase-1`). Workspace gains the `microbench`
+  member.
 - 2026-11-24 — Phase 1 slices S5-S6 landed (filters + differential). The
   three filter processors and all four style filters ported from C++;
   differential over a 1012-case corpus (hand-written edge cases + seeded

@@ -1,0 +1,22 @@
+[package]
+name = "microbench"
+version = "0.0.0"
+description = "Phase 1 hand-rolled microbenchmarks (Instant + black_box, zero deps). Dev tool, never published."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ryml = { path = "../../crates/ryml" }
+
+[[bin]]
+name = "microbench"
+path = "src/main.rs"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

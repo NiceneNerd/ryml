@@ -5,7 +5,7 @@
 //! | command    | what it runs |
 //! |---|---|
 //! | `phase-0`  | every Phase 0 gate check |
-//! | `phase-1`  | every Phase 1 gate check (currently the Phase 0 set; filter differential and microbenchmarks join with slices 5-7) |
+//! | `phase-1`  | Phase 0 checks + live C++ filter differential (when the oracle binary exists) + T1-vs-T3 storage microbenchmarks (smoke bound 1.5x) |
 //! | `scan`     | the Part-A AI-code-smell scanner over the tracked tree |
 //! | `pin`      | the C++ oracle submodule pin check |
 //! | `unsafe`   | `forbid(unsafe_code)` presence in first-party crates |
