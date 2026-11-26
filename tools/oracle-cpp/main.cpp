@@ -49,6 +49,12 @@
 //       the event slots, modified source and used arena from every parse, and
 //       the median is the per-parse median (robust against interference).
 //
+//   tree-dump <hex-yaml>
+//       Phase 3 canonical tree dump. Parses the subject into a tree and
+//       prints one line per node with its links, type bits and the key/value
+//       scalar, tag and anchor views, each marked with its origin (source or
+//       arena) and hex bytes.
+//
 // The canonical-tree-dump subcommand lands with Phase 3.
 
 #include <ryml.hpp>
@@ -102,6 +108,20 @@ void print_hex(const unsigned char *s, size_t n)
         std::fputc(dig[s[i] >> 4], stdout);
         std::fputc(dig[s[i] & 0xf], stdout);
     }
+}
+
+// The hex bytes of a buffer, as a string.
+std::string hex_string(const unsigned char *s, size_t n)
+{
+    static const char *dig = "0123456789abcdef";
+    std::string out;
+    out.reserve(n * 2);
+    for(size_t i = 0; i < n; ++i)
+    {
+        out.push_back(dig[s[i] >> 4]);
+        out.push_back(dig[s[i] & 0xf]);
+    }
+    return out;
 }
 
 struct Engine
@@ -358,6 +378,102 @@ int json_main(int argc, char **argv)
     std::printf("arena %zu\n", arena_used);
     std::printf("a ");
     print_hex(reinterpret_cast<const unsigned char *>(b.arena.str), arena_used);
+    std::fputc('\n', stdout);
+    return 0;
+}
+
+// Canonical tree dump: the parsed tree in a machine-comparable form. One
+// line per node, in node-id order, with the node's links, its type bits and
+// the six scalar views (key/value scalar, tag and anchor). Each scalar view
+// is `-` when unset, else an origin marker (`S` for the source buffer, `A`
+// for the tree arena) followed by the hex bytes.
+//
+//   tree-dump <hex-yaml>
+//
+// Prints `ok`, the node count and root id, one `n ...` line per node, then
+// the used arena bytes and the in-place-modified source. A parse error prints
+// the same strict `err <offset> <line> <col>` line as the events mode.
+int tree_dump_main(int argc, char **argv)
+{
+    if(argc != 3)
+    {
+        std::fprintf(stderr, "usage: oracle-cpp tree-dump <hex-yaml>\n");
+        return 2;
+    }
+    bool ok = false;
+    const std::string yaml = decode_hex(argv[2], &ok);
+    if(!ok)
+    {
+        std::fprintf(stderr, "invalid hex subject\n");
+        return 2;
+    }
+
+    Engine e;
+    std::vector<char> buf(yaml.begin(), yaml.end());
+    c4::substr src = c4::to_substr(buf);
+    if(setjmp(g_err_jmp) != 0)
+    {
+        if(g_err_is_basic)
+            return 3;
+        std::printf("err %zu %zu %zu\n", g_err_ymlloc.offset, g_err_ymlloc.line, g_err_ymlloc.col);
+        return 0;
+    }
+    e.engine.parse_in_place_ev("", src);
+
+    const c4::yml::Tree &tree = e.tree;
+    const c4::csubstr arena = tree.arena();
+    const uintptr_t arena_begin = reinterpret_cast<uintptr_t>(arena.str);
+    const uintptr_t arena_end = arena_begin + arena.len;
+
+    // The origin of a scalar view: `A` when it points into the tree arena,
+    // `S` when it points into the (in-place) source buffer.
+    auto view = [&](c4::csubstr s) -> std::string
+    {
+        if(s.str == nullptr)
+            return "-";
+        const uintptr_t p = reinterpret_cast<uintptr_t>(s.str);
+        const char origin = (p >= arena_begin && p < arena_end) ? 'A' : 'S';
+        std::string out(1, origin);
+        out += hex_string(reinterpret_cast<const unsigned char *>(s.str), s.len);
+        return out;
+    };
+    auto link = [](c4::yml::id_type id) -> std::string
+    {
+        return id == c4::yml::NONE ? std::string("-") : std::to_string(static_cast<size_t>(id));
+    };
+
+    std::printf("ok\n");
+    std::printf("size %zu\n", static_cast<size_t>(tree.size()));
+    std::printf("root %zu\n", static_cast<size_t>(tree.root_id()));
+    for(c4::yml::id_type id = 0; id < tree.size(); ++id)
+    {
+        size_t depth = 0;
+        for(c4::yml::id_type p = tree.parent(id); p != c4::yml::NONE; p = tree.parent(p))
+            ++depth;
+        const uint32_t bits = static_cast<uint32_t>(tree.type(id));
+        std::printf("n %zu d=%zu p=%s fc=%s lc=%s ns=%s ps=%s ty=%08x k=%s kt=%s ka=%s v=%s vt=%s va=%s\n",
+                    static_cast<size_t>(id),
+                    depth,
+                    link(tree.parent(id)).c_str(),
+                    link(tree.first_child(id)).c_str(),
+                    link(tree.last_child(id)).c_str(),
+                    link(tree.next_sibling(id)).c_str(),
+                    link(tree.prev_sibling(id)).c_str(),
+                    bits,
+                    tree.has_key(id) ? view(tree.key(id)).c_str() : "-",
+                    tree.has_key_tag(id) ? view(tree.key_tag(id)).c_str() : "-",
+                    tree.has_key_anchor(id) ? view(tree.key_anchor(id)).c_str() : "-",
+                    tree.has_val(id) ? view(tree.val(id)).c_str() : "-",
+                    tree.has_val_tag(id) ? view(tree.val_tag(id)).c_str() : "-",
+                    tree.has_val_anchor(id) ? view(tree.val_anchor(id)).c_str() : "-");
+    }
+    std::printf("arena %zu\n", static_cast<size_t>(arena.len));
+    std::printf("a ");
+    print_hex(reinterpret_cast<const unsigned char *>(arena.str), arena.len);
+    std::fputc('\n', stdout);
+    std::printf("src %zu\n", static_cast<size_t>(src.len));
+    std::printf("s ");
+    print_hex(reinterpret_cast<const unsigned char *>(src.str), src.len);
     std::fputc('\n', stdout);
     return 0;
 }
@@ -649,6 +765,9 @@ int main(int argc, char **argv)
     if(argc >= 2 && std::string(argv[1]) == "json")
         return json_main(argc, argv);
 
+    if(argc >= 2 && std::string(argv[1]) == "tree-dump")
+        return tree_dump_main(argc, argv);
+
     if(argc >= 2 && std::string(argv[1]) == "bench-ints")
         return bench_ints_main(argc, argv);
 
@@ -657,7 +776,7 @@ int main(int argc, char **argv)
 
     if(argc != 3 || std::string(argv[1]) != "emit")
     {
-        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events [default|unfiltered|resolve|resolve-all] <hex-yaml>\n       oracle-cpp json <hex-json>\n       oracle-cpp suite-events <hex-inputs-file>\n       oracle-cpp bench-ints <file> <inner>\n");
+        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events [default|unfiltered|resolve|resolve-all] <hex-yaml>\n       oracle-cpp json <hex-json>\n       oracle-cpp tree-dump <hex-yaml>\n       oracle-cpp suite-events <hex-inputs-file>\n       oracle-cpp bench-ints <file> <inner>\n");
         return 2;
     }
     std::ifstream in(argv[2], std::ios::binary);

@@ -233,6 +233,58 @@ pub fn phase2() -> Res<()> {
     Ok(())
 }
 
+/// The Phase 3 gate: everything from Phase 2, plus the canonical tree-dump
+/// differential against the recorded baseline and, when available, the live
+/// C++ oracle. The tree tests are `#[ignore]`d so earlier gates stay green
+/// while the tree API is being ported.
+pub fn phase3() -> Res<()> {
+    phase2()?;
+    step("tree differential vs recorded C++ baseline");
+    run(
+        cargo(),
+        &[
+            "test",
+            "-p",
+            "ryml",
+            "--test",
+            "tree_dump",
+            "tree_vs_baseline",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ],
+        &[],
+    )?;
+    let oracle = repo_root()?.join("build-oracle/oracle-cpp");
+    if oracle.is_file() {
+        step("tree differential vs live C++ oracle");
+        let Some(oracle_str) = oracle.to_str() else {
+            return Err("oracle path is not utf-8".to_string());
+        };
+        let oracle_str = oracle_str.to_string();
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "tree_dump",
+                "tree_vs_live_oracle",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            &[("RYML_ORACLE_BIN", oracle_str.as_str())],
+        )?;
+    } else {
+        step("tree differential vs live C++ oracle (skipped: no build-oracle/oracle-cpp)");
+    }
+    Ok(())
+}
+
 /// Run the Phase 1 microbenchmarks at a small size and fail if any T3/T1
 /// ratio exceeds the structural-slowdown smoke bound (1.5x). The formal
 /// D1 performance gates (5% geomean / 10% per-case vs C++) are Phase 7.

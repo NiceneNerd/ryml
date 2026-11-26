@@ -26,9 +26,9 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 2 — parser through integer events: COMPLETE, GATE GREEN** (slices 1-8 landed: flow, block, documents/comments/BOM, all scalar styles, `RSEQIMAP`, tag resolution options, the JSON entry point, source locations, capacity estimation, `scalar_filtering(false)`) |
-| Last passing gate | `cargo run -p gate -- phase-2` — phase-0 checks, phase-1 filter differential + storage microbenchmarks, strict parser differential vs the recorded baseline **and** the live C++ oracle (1952/1952 cases byte-identical in default, unfiltered, resolve and resolve-all modes, including `AREN`), JSON differential (80/80 vs baseline and live oracle), YAML test-suite events (6656/6656 parts, oracle-arbitrated, 2508 oracle-vs-suite deviations documented), location tests (13 ported `test_location.cpp` cases), capacity/`scalar_filtering(false)` tree tests, and the §9.3 parser checkpoint. |
-| Next | Phase 3: tree handler + tree API, starting with an oracle canonical DFS `tree-dump` mode for structural comparison. |
+| Phase | **Phase 3 — tree handler + tree API: IN PROGRESS** (Phase 2 complete; the canonical tree-dump differential is green) |
+| Last passing gate | `cargo run -p gate -- phase-3` — all phase-2 checks (1952/1952 strict events in four modes, 80/80 JSON, 6656/6656 YAML-suite parts, locations/capacity tests, §9.3 checkpoint) plus the canonical tree differential: **1952/1952 tree dumps byte-identical** to the recorded baseline and the live C++ oracle. |
+| Next | Phase 3 tree API: complete `TreeHandler` semantics vs C++ `event_handler_tree.hpp`, then lookup/iteration/accessors, mutation/duplication/reorder, reuse, typed scalar reading, and hierarchy/span property tests. |
 | Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus (pinned-CPU re-run): plain-block Rust/C++ ≈ 0.90, JSON-shaped ≈ 0.58-0.75, two-case geomean ≈ 0.79-0.82 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
@@ -64,18 +64,22 @@ unpublishing of the old crate.
   tree capacity estimation (`estimate_tree_capacity` +
   `reserve_from_source`), and `scalar_filtering(false)`.
 - `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `phase-2`,
-  `scan`, `pin`, `unsafe`, `package`).
+  `phase-3`, `scan`, `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
   Modes: `emit <file.yaml>` (parse + re-emit), `filter <style> <ind>
   <chomp> <hex-subject>` (all four filter modes; zero-capacity runs report
   the required length; syntax errors longjmp to an `err` line; srcdst runs
   carry 4 KiB guard slack because release-mode C++ `set_at` writes
   unguarded), `events [default|unfiltered|resolve|resolve-all] <hex-yaml>`
-  (strict integer-event stream) and `json <hex-json>` (JSON event stream).
+  (strict integer-event stream), `json <hex-json>` (JSON event stream) and
+  `tree-dump <hex-yaml>` (canonical tree dump: per-node links, type bits and
+  the six scalar views with source/arena origin markers).
 - `fixtures/parse-cases/` — 1952-case deterministic engine/synthetic corpus
-  with a recorded event baseline; `tests/events_diff.rs` validates baseline
-  identity and compares per case, with isolated case failures, against the
-  recorded baseline and, when `RYML_ORACLE_BIN` is set, the live oracle.
+  with a recorded event baseline and a recorded tree baseline
+  (`tree-baseline.txt`, from `record.py tree-dump`);
+  `tests/events_diff.rs` and `tests/tree_dump.rs` validate baseline identity
+  and compare per case, with isolated case failures, against the recorded
+  baseline and, when `RYML_ORACLE_BIN` is set, the live oracle.
 - `crates/ryml/src/filter.rs` — the three processors (`SrcDst`,
   `InplaceEnd`, `InplaceMid`) and the four style filters, ported line-by-line
   from `filter_processor.hpp` + `parse_engine.def.hpp` (release-mode
@@ -138,15 +142,28 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
    gate, and any open regressions.
 
 Next up (Phase 3, tree handler + tree API):
-- Oracle canonical DFS `tree-dump <hex-yaml>` mode (structural comparison,
-  not emitter-based).
-- Complete `TreeHandler` semantics vs C++ `event_handler_tree.hpp`, then
+- Complete `TreeHandler` semantics vs C++ `event_handler_tree.hpp`
+  (non-root destinations and fixed-parser support are separate work), then
   lookup/iteration/accessors, mutation/duplication/reorder, reuse, typed
   scalar reading, and hierarchy/span property tests. Cross-tree duplication
   copies scalar bytes into the destination arena; same-tree duplication may
   reuse spans.
 
 ## Log
+
+- 2026-11-25 — Phase 3 slice 1: **canonical tree-dump differential green.**
+  New oracle mode `tree-dump <hex-yaml>` prints the parsed tree in a
+  canonical form: one line per node (in id order) with its links, depth, type
+  bits and the six scalar views, each marked with its origin (`S` source /
+  `A` arena) and hex bytes, plus the used arena and the modified source.
+  `tests/tree_dump.rs` renders the same dump from the owning Rust tree and
+  compares byte-for-byte: **1952/1952** cases match both the recorded
+  baseline (`fixtures/parse-cases/tree-baseline.txt`) and the live oracle.
+  The comparison exposed a dump-semantics subtlety, not a parser bug: after
+  stream promotion the root keeps stale spans in storage, but C++ only
+  exposes a scalar view when its type bit is set, so the Rust dump guards by
+  the type bits too. `record.py` gained a `tree-dump` mode and `gate phase-3`
+  runs the tree differential (baseline + live) on top of all phase-2 checks.
 
 - 2026-11-25 — **Phase 2 complete; phase-2 gate green.** Slices 6-8 landed:
   tag resolution in the engine (`resolve_tags`/`resolve_tags_all`, per-document
