@@ -28,7 +28,7 @@ unpublishing of the old crate.
 |---|---|
 | Phase | **Phase 3 — tree handler + tree API: IN PROGRESS** (Phase 2 complete; the canonical tree-dump differential is green) |
 | Last passing gate | `cargo run -p gate -- phase-3` — all phase-2 checks (1952/1952 strict events in four modes, 80/80 JSON, 6656/6656 YAML-suite parts, locations/capacity tests, §9.3 checkpoint) plus the canonical tree differential: **1952/1952 tree dumps byte-identical** to the recorded baseline and the live C++ oracle. |
-| Next | Phase 3 tree API: complete `TreeHandler` semantics vs C++ `event_handler_tree.hpp`, then lookup/iteration/accessors, mutation/duplication/reorder, reuse, typed scalar reading, and hierarchy/span property tests. |
+| Next | Phase 3 tree API: mutation/duplication/reorder, tree reuse, typed scalar reading, and hierarchy/span property tests. Lookup/iteration/accessors landed (`tests/tree_api.rs`). |
 | Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus (pinned-CPU re-run): plain-block Rust/C++ ≈ 0.90, JSON-shaped ≈ 0.58-0.75, two-case geomean ≈ 0.79-0.82 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
@@ -150,6 +150,18 @@ Next up (Phase 3, tree handler + tree API):
   reuse spans.
 
 ## Log
+
+- 2026-11-25 — Phase 3 slice 2: **tree lookup/iteration/accessors.** `Tree`
+  gains `has_key`/`has_val`, `is_map`/`is_seq`/`is_container`/`is_stream`,
+  resolved `key`/`val`/`key_tag`/`val_tag`/`key_anchor`/`val_anchor`
+  accessors (guarded by the type bits, empty/null views resolving to empty
+  bytes as in C++), `num_children`, `child`, `find_child` (first match,
+  duplicate keys allowed) and a `Children` iterator. `tests/tree_api.rs`
+  pins the semantics with oracle-checked expectations (`~` stays literal;
+  `b:` is a set-but-null val view) and a corpus-wide consistency test:
+  `children()`, `num_children()` and `child(i)` agree on every node of all
+  530 corpus trees, and every child points back at its parent.
+  `gate phase-3` green.
 
 - 2026-11-25 — Phase 3 slice 1: **canonical tree-dump differential green.**
   New oracle mode `tree-dump <hex-yaml>` prints the parsed tree in a

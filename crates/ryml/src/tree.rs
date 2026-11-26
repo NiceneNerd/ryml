@@ -290,6 +290,25 @@ pub struct Tree {
     locations: Option<Vec<u32>>,
 }
 
+/// Iterator over the children of a node, in document order
+/// (C++ `Tree::children`).
+#[cfg(feature = "alloc")]
+pub struct Children<'a> {
+    tree: &'a Tree,
+    next: Option<NodeId>,
+}
+
+#[cfg(feature = "alloc")]
+impl Iterator for Children<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        let id = self.next?;
+        self.next = self.tree.node(id).next_sibling();
+        Some(id)
+    }
+}
+
 #[cfg(feature = "alloc")]
 impl Tree {
     /// A tree with the C++ default initial node capacity (16).
@@ -331,6 +350,137 @@ impl Tree {
 
     pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
         self.core.nodes.get_mut(id)
+    }
+
+    /// Whether the key scalar is set (C++ `Tree::has_key`).
+    pub fn has_key(&self, id: NodeId) -> bool {
+        self.node(id).ty().has_key()
+    }
+
+    /// Whether the val scalar is set (C++ `Tree::has_val`).
+    pub fn has_val(&self, id: NodeId) -> bool {
+        self.node(id).ty().has_val()
+    }
+
+    /// Whether the node is a map (C++ `Tree::is_map`).
+    pub fn is_map(&self, id: NodeId) -> bool {
+        self.node(id).ty().is_map()
+    }
+
+    /// Whether the node is a seq (C++ `Tree::is_seq`).
+    pub fn is_seq(&self, id: NodeId) -> bool {
+        self.node(id).ty().is_seq()
+    }
+
+    /// Whether the node is a map or seq (C++ `Tree::is_container`).
+    pub fn is_container(&self, id: NodeId) -> bool {
+        self.node(id).ty().is_container()
+    }
+
+    /// Whether the node is a stream (C++ `Tree::is_stream`).
+    pub fn is_stream(&self, id: NodeId) -> bool {
+        self.node(id).ty().is_stream()
+    }
+
+    /// The key bytes (C++ `Tree::key`).
+    ///
+    /// `None` when the key scalar is not set (the `KEY` bit is clear). A set
+    /// but empty or null-view key resolves to an empty slice, as in C++.
+    pub fn key(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_key() {
+            return None;
+        }
+        Some(match node.key().get() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The val bytes (C++ `Tree::val`), with the same empty/null convention
+    /// as [`Tree::key`].
+    pub fn val(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_val() {
+            return None;
+        }
+        Some(match node.val().get() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The key tag bytes (C++ `Tree::key_tag`).
+    pub fn key_tag(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_key_tag() {
+            return None;
+        }
+        Some(match node.key().tag() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The val tag bytes (C++ `Tree::val_tag`).
+    pub fn val_tag(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_val_tag() {
+            return None;
+        }
+        Some(match node.val().tag() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The key anchor bytes (C++ `Tree::key_anchor`).
+    pub fn key_anchor(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_key_anchor() {
+            return None;
+        }
+        Some(match node.key().anchor() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The val anchor bytes (C++ `Tree::val_anchor`).
+    pub fn val_anchor(&self, id: NodeId) -> Option<&[u8]> {
+        let node = self.node(id);
+        if !node.ty().has_val_anchor() {
+            return None;
+        }
+        Some(match node.val().anchor() {
+            Some(span) => self.resolve(span).unwrap_or(&[]),
+            None => &[],
+        })
+    }
+
+    /// The number of children (C++ `Tree::num_children`).
+    pub fn num_children(&self, id: NodeId) -> u32 {
+        self.children(id).count() as u32
+    }
+
+    /// The `index`-th child, or `None` when out of range (C++ `Tree::child`).
+    pub fn child(&self, id: NodeId, index: u32) -> Option<NodeId> {
+        self.children(id).nth(index as usize)
+    }
+
+    /// The first child whose key equals `key`, or `None`
+    /// (C++ `Tree::find_child`). Duplicate keys are allowed; the first match
+    /// in document order wins.
+    pub fn find_child(&self, id: NodeId, key: &[u8]) -> Option<NodeId> {
+        self.children(id).find(|&c| self.key(c) == Some(key))
+    }
+
+    /// Iterate over the children in document order (C++ `Tree::children`).
+    pub fn children(&self, id: NodeId) -> Children<'_> {
+        Children {
+            tree: self,
+            next: self.node(id).first_child(),
+        }
     }
 
     pub(crate) fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError> {

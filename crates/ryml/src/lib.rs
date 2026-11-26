@@ -82,7 +82,7 @@ pub use crate::scalar::Scalar;
 pub use crate::span::{Origin, Span};
 pub use crate::tree::FixedTree;
 #[cfg(feature = "alloc")]
-pub use crate::tree::Tree;
+pub use crate::tree::{Children, Tree};
 
 /// The C++ baseline this port targets: rapidyaml 0.16.0 at the pinned oracle
 /// commit (the `ext/rapidyaml` submodule). Recorded here so the pin travels with

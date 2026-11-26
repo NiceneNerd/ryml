@@ -50,6 +50,11 @@ name = "tree_dump"
 path = "tests/tree_dump.rs"
 required-features = ["alloc"]
 
+[[test]]
+name = "tree_api"
+path = "tests/tree_api.rs"
+required-features = ["alloc"]
+
 [lints.rust]
 missing_docs = "deny"
 
