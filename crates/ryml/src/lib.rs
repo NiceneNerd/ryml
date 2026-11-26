@@ -11,10 +11,13 @@
 //! `Span`, `NodeType`, `Scalar`, `Node`), the storage seams with growable and
 //! fixed backends, the tree core (free list, hierarchy, arena), span
 //! resolution and the scalar filters are in place. Phase 2 (parser through
-//! integer events) is in progress: the alloc-gated `parse` module currently
-//! covers the flow/scalar/directive slices under differential testing, while
-//! block containers, block scalars, JSON paths and tag resolution are still
-//! being ported. See `PROGRESS.md` at the repository root.
+//! integer events) is complete: the alloc-gated `parse` module covers flow
+//! and block containers, all scalar styles with their filters, documents and
+//! annotations, tag resolution, the dedicated JSON engine, source locations
+//! and capacity estimation, and it is differentially tested against the C++
+//! oracle (strict byte-identical integer events). Phase 3 (tree API on top of
+//! the tree handler) is in progress. See `PROGRESS.md` at the repository
+//! root.
 //!
 //! ## Build tiers
 //!

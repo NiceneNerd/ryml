@@ -170,3 +170,106 @@ fn borrowed_source_ok() {
     let item = children(&tree, tree.root())[0];
     assert_eq!(scalar(&tree, item, false).as_deref(), Some(&b"value"[..]));
 }
+
+#[test]
+fn unfiltered_scalars_raw() {
+    let src = br#"["a\nb", 'it''s', plain]"#;
+    let tree = parse::parse_tree_with(src, ParserOptions::new().scalar_filtering(false)).unwrap();
+    let items = children(&tree, tree.root());
+    assert_eq!(items.len(), 3);
+    // Only scalars that needed filtering are marked UNFLT (C++ marks in
+    // `_maybe_filter_*` only under `sc.needs_filter`).
+    for &item in &items[..2] {
+        assert!(
+            tree.node(item)
+                .ty()
+                .has_all(NodeType::VAL | NodeType::VAL_UNFILT)
+        );
+    }
+    assert!(
+        tree.node(items[2])
+            .ty()
+            .has_all(NodeType::VAL | NodeType::VAL_PLAIN)
+    );
+    assert!(!tree.node(items[2]).ty().is_val_unfiltered());
+    // Unfiltered scalars keep their raw source bytes, escapes intact (the
+    // span excludes the quotes, as in the filtered case).
+    assert_eq!(
+        scalar(&tree, items[0], false).as_deref(),
+        Some(&br#"a\nb"#[..])
+    );
+    assert_eq!(
+        scalar(&tree, items[1], false).as_deref(),
+        Some(&b"it''s"[..])
+    );
+    assert_eq!(
+        scalar(&tree, items[2], false).as_deref(),
+        Some(&b"plain"[..])
+    );
+
+    // Filtering on (the default) produces the decoded bytes instead.
+    let tree = parse::parse_tree(src).unwrap();
+    let items = children(&tree, tree.root());
+    assert_eq!(
+        scalar(&tree, items[0], false).as_deref(),
+        Some(&b"a\nb"[..])
+    );
+    assert_eq!(
+        scalar(&tree, items[1], false).as_deref(),
+        Some(&b"it's"[..])
+    );
+}
+
+/// A source of repeated `- name: foo\n  x: 1\n` entries: 3 nodes per entry.
+fn many_entries(min_size: usize) -> Vec<u8> {
+    let mut src = Vec::new();
+    while src.len() < min_size {
+        src.extend_from_slice(b"- name: foo\n  x: 1\n");
+    }
+    src
+}
+
+#[test]
+fn capacity_estimate_reserves() {
+    let src = many_entries(200 * 1024);
+    assert!(src.len() >= 128 * 1024);
+    let full = parse::estimate_tree_capacity(&src) as usize;
+    // Each 19-byte entry adds exactly 3 nodes.
+    assert_eq!(full, 1 + 3 * (src.len() / 19));
+
+    let tree = parse::parse_tree(&src).unwrap();
+    assert_eq!(tree.size() as usize, full);
+    // The sampled estimate reserved room up front: no growth past the
+    // estimate plus its 25% margin.
+    assert!(tree.node_capacity() >= full, "cap {}", tree.node_capacity());
+    assert!(
+        tree.node_capacity() <= full + full / 4 + 16,
+        "cap {}",
+        tree.node_capacity()
+    );
+
+    // With estimation off, the node array grows by doubling instead.
+    let tree = parse::parse_tree_with(&src, ParserOptions::new().estimate_capacity(false)).unwrap();
+    assert_eq!(tree.size() as usize, full);
+    let cap = tree.node_capacity();
+    assert!(cap >= full && cap < 2 * full, "cap {cap}");
+    assert_eq!(cap & (cap - 1), 0, "doubling growth keeps a power of two");
+}
+
+#[test]
+fn estimate_ignores_small() {
+    let src = many_entries(1000);
+    let tree = parse::parse_tree(&src).unwrap();
+    let size = tree.size() as usize;
+    assert_eq!(size, 1 + 3 * (src.len() / 19));
+    // Below the 128 KiB threshold the source is not sampled: the capacity is
+    // the doubling-growth high-water mark (16 -> ... -> 256).
+    assert_eq!(tree.node_capacity(), 256);
+
+    // A custom threshold forces reservation even for a small source.
+    let mut opts = ParserOptions::new();
+    opts = opts.with_estimate_min_size(0);
+    let tree = parse::parse_tree_with(&src, opts).unwrap();
+    let est = parse::estimate_tree_capacity(&src) as usize;
+    assert_eq!(tree.node_capacity(), est + (est - 1) / 4);
+}

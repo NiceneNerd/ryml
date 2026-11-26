@@ -13,6 +13,8 @@ use crate::node::Node;
 #[cfg(feature = "alloc")]
 use crate::node_type::NodeType;
 #[cfg(feature = "alloc")]
+use crate::parse::state::Location;
+#[cfg(feature = "alloc")]
 use crate::span::Origin;
 use crate::span::Span;
 use crate::store::{ByteStore, FixedBytes, FixedNodes, NodeStore};
@@ -285,6 +287,7 @@ impl<N: NodeStore, B: ByteStore> TreeCore<N, B> {
 pub struct Tree {
     core: TreeCore<VecNodes, VecBytes>,
     source: Option<Vec<u8>>,
+    locations: Option<Vec<u32>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -299,6 +302,7 @@ impl Tree {
         Ok(Tree {
             core: TreeCore::new(VecNodes::with_capacity(nodes)?, VecBytes::new())?,
             source: None,
+            locations: None,
         })
     }
 
@@ -397,6 +401,191 @@ impl Tree {
         match span.origin() {
             Origin::Source => span.resolve(self.source.as_deref()?, self.core.arena.as_slice()),
             Origin::Arena => span.resolve(&[], self.core.arena.as_slice()),
+        }
+    }
+
+    /// Snapshot the newline offsets of `src` for later location queries
+    /// (C++ `ParseEngine::_prepare_locations`).
+    ///
+    /// The table stores the offset of every `\n` plus `src.len()` as a final
+    /// sentinel. It must be built from the original source, before parsing
+    /// mutates scalars in place.
+    pub fn prepare_locations(&mut self, src: &[u8]) -> Result<(), CapacityError> {
+        if src.len() > u32::MAX as usize {
+            return Err(CapacityError::locations(src.len()));
+        }
+        let count = 1 + src.iter().filter(|&&b| b == b'\n').count();
+        // C++ `_resize_locations` never allocates fewer than 16 entries.
+        let capacity = count.max(16);
+        let mut offsets: Vec<u32> = Vec::new();
+        offsets
+            .try_reserve(capacity)
+            .map_err(|_| CapacityError::locations(capacity))?;
+        for (i, &b) in src.iter().enumerate() {
+            if b == b'\n' {
+                offsets.push(i as u32);
+            }
+        }
+        offsets.push(src.len() as u32);
+        self.locations = Some(offsets);
+        Ok(())
+    }
+
+    /// Drop the newline-offset table (location queries return `None`).
+    pub fn clear_locations(&mut self) {
+        self.locations = None;
+    }
+
+    /// Whether a newline-offset table is installed.
+    pub fn has_locations(&self) -> bool {
+        self.locations.is_some()
+    }
+
+    /// Zero-based source location of `offset` (C++ `Parser::val_location`).
+    ///
+    /// Returns `None` when locations were not enabled, when no source is
+    /// installed, or when `offset` is past the source.
+    pub fn val_location(&self, offset: usize) -> Option<Location> {
+        let src = self.source.as_deref()?;
+        let offsets = self.locations.as_deref()?;
+        if src.is_empty() {
+            return Some(Location {
+                offset: 0,
+                line: 0,
+                col: 0,
+            });
+        }
+        if offset > src.len() {
+            return None;
+        }
+        // C++ uses a linear scan for small tables and bisection otherwise;
+        // both find the first newline at or after the offset (the linear scan
+        // is strict, but scalars never start on a newline).
+        let idx = if offsets.len() < 30 {
+            offsets.iter().position(|&o| o as usize > offset)?
+        } else {
+            let mut count = offsets.len();
+            let mut base = 0usize;
+            while count > 0 {
+                let step = count >> 1;
+                let it = base + step;
+                if (offsets[it] as usize) < offset {
+                    base = it + 1;
+                    count -= step + 1;
+                } else {
+                    count = step;
+                }
+            }
+            base
+        };
+        if idx >= offsets.len() {
+            return None;
+        }
+        let line = idx;
+        let col = if idx > 0 {
+            offset - offsets[idx - 1] as usize - 1
+        } else {
+            offset
+        };
+        Some(Location { offset, line, col })
+    }
+
+    /// Zero-based source location of a node (C++ `Tree::location`).
+    ///
+    /// Keys win over values; containers use the position saved when the
+    /// container began (adjusted to the first child key when that is
+    /// earlier); otherwise the previous sibling, next sibling and parent are
+    /// tried in that order. When nothing resolves, the location of the start
+    /// of the source is returned, matching C++'s fallback.
+    ///
+    /// Returns `None` when locations were not enabled for the parse, or when
+    /// no owned source is installed.
+    pub fn location(&self, node: NodeId) -> Option<Location> {
+        self.locations.as_ref()?;
+        self.source.as_ref()?;
+        let mut loc = Location::default();
+        if self.location_from_node(node, &mut loc, 0) {
+            Some(loc)
+        } else {
+            self.val_location(0)
+        }
+    }
+
+    fn location_from_node(&self, node: NodeId, loc: &mut Location, level: u32) -> bool {
+        let n = self.node(node);
+        let ty = n.ty();
+        if ty.has_key() {
+            if let Some(k) = n.key().get() {
+                if k.origin() == Origin::Source {
+                    if let Some(l) = self.val_location(k.start() as usize) {
+                        *loc = l;
+                        return true;
+                    }
+                }
+            }
+        }
+        if ty.has_val() {
+            if let Some(v) = n.val().get() {
+                if v.origin() == Origin::Source {
+                    if let Some(l) = self.val_location(v.start() as usize) {
+                        *loc = l;
+                        return true;
+                    }
+                }
+            }
+        }
+        if ty.is_container() && self.location_from_cont(node, loc) {
+            return true;
+        }
+        if !ty.is_notype() && level == 0 {
+            if let Some(prev) = n.prev_sibling() {
+                if self.location_from_node(prev, loc, level + 1) {
+                    return true;
+                }
+            }
+            if let Some(next) = n.next_sibling() {
+                if self.location_from_node(next, loc, level + 1) {
+                    return true;
+                }
+            }
+            if let Some(parent) = n.parent() {
+                if self.location_from_node(parent, loc, level + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn location_from_cont(&self, node: NodeId, loc: &mut Location) -> bool {
+        let n = self.node(node);
+        if !n.ty().is_stream() {
+            let mut node_start = n.val().get().map_or(0, |s| s.start() as usize);
+            if let Some(child) = n.first_child() {
+                let c = self.node(child);
+                if c.ty().has_key() {
+                    if let Some(k) = c.key().get() {
+                        if k.origin() == Origin::Source && node_start > k.start() as usize {
+                            node_start = k.start() as usize;
+                        }
+                    }
+                }
+            }
+            match self.val_location(node_start) {
+                Some(l) => {
+                    *loc = l;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            match self.val_location(0) {
+                Some(l) => {
+                    *loc = l;
+                    true
+                }
+                None => false,
+            }
         }
     }
 }

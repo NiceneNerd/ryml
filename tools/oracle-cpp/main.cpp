@@ -18,11 +18,15 @@
 //       reported as `err` (the C++ error position is document-relative and
 //       not comparable in standalone mode; parity is error-vs-error).
 //
-//   events <hex-yaml>
+//   json <hex-json>
+//       Phase 2 JSON parser differential: as `events`, but through the
+//       dedicated JSON entry point.
+//   events [default|unfiltered|resolve|resolve-all] <hex-yaml>
 //       Phase 2 parser differential. Parses the subject (hex-encoded argv,
 //       binary-safe) in place into a mutable copy with
-//       extra::ievt::EventHandlerInts<true> (resizing event/arena buffers,
-//       default ParserOptions) and prints a strict flat dump:
+//       extra::ievt::EventHandlerInts<true> (resizing event/arena buffers)
+//       and prints a strict flat dump. The optional mode selects parser
+//       options; omitting it uses the defaults:
 //         ok
 //         evts <n>
 //         e <slot-as-8-hex-digits>      (one per event-array slot, in order)
@@ -236,13 +240,28 @@ std::string decode_hex(const std::string &hex, bool *ok)
 // output format.
 int events_main(int argc, char **argv)
 {
-    if(argc != 3)
+    if(argc != 3 && argc != 4)
     {
-        std::fprintf(stderr, "usage: oracle-cpp events <hex-yaml>\n");
+        std::fprintf(stderr, "usage: oracle-cpp events [default|unfiltered|resolve|resolve-all] <hex-yaml>\n");
+        return 2;
+    }
+    const char *mode = argc == 4 ? argv[2] : "default";
+    const char *hex = argv[argc - 1];
+    c4::yml::ParserOptions opts;
+    const std::string mode_str = mode;
+    if(mode_str == "unfiltered")
+        opts.scalar_filtering(false);
+    else if(mode_str == "resolve")
+        opts.resolve_tags(true);
+    else if(mode_str == "resolve-all")
+        opts.resolve_tags(true).resolve_tags_all(true);
+    else if(mode_str != "default")
+    {
+        std::fprintf(stderr, "unknown parser option mode %s\n", mode);
         return 2;
     }
     bool ok = false;
-    const std::string yaml = decode_hex(argv[2], &ok);
+    const std::string yaml = decode_hex(hex, &ok);
     if(!ok)
     {
         std::fprintf(stderr, "invalid hex subject\n");
@@ -254,7 +273,7 @@ int events_main(int argc, char **argv)
     cb.set_error_parse(error_parse_cb);
     cb.set_error_basic(error_basic_cb);
     Handler handler{cb};
-    c4::yml::ParseEngine<Handler> parser(&handler);
+    c4::yml::ParseEngine<Handler> parser(&handler, opts);
 
     std::vector<char> buf(yaml.begin(), yaml.end());
     c4::substr src = c4::to_substr(buf);
@@ -272,6 +291,59 @@ int events_main(int argc, char **argv)
     }
     handler.reset(src);
     parser.parse_in_place_ev("", src);
+
+    const c4::yml::extra::ievt::Buffers b = handler.get_buffers();
+    const size_t arena_used = handler.required_size_arena();
+    std::printf("ok\n");
+    std::printf("evts %d\n", static_cast<int>(b.evts.len));
+    for(int i = 0; i < b.evts.len; ++i)
+        std::printf("e %08x\n", static_cast<unsigned>(static_cast<uint32_t>(b.evts.ptr[i])));
+    std::printf("src %zu\n", b.src.len);
+    std::printf("s ");
+    print_hex(reinterpret_cast<const unsigned char *>(b.src.str), b.src.len);
+    std::fputc('\n', stdout);
+    std::printf("arena %zu\n", arena_used);
+    std::printf("a ");
+    print_hex(reinterpret_cast<const unsigned char *>(b.arena.str), arena_used);
+    std::fputc('\n', stdout);
+    return 0;
+}
+
+// Phase 2: JSON integer-event differential. Same strict output as `events`,
+// but through ParseEngine::parse_json_in_place_ev.
+int json_main(int argc, char **argv)
+{
+    if(argc != 3)
+    {
+        std::fprintf(stderr, "usage: oracle-cpp json <hex-json>\n");
+        return 2;
+    }
+    bool ok = false;
+    const std::string json = decode_hex(argv[2], &ok);
+    if(!ok)
+    {
+        std::fprintf(stderr, "invalid hex subject\n");
+        return 2;
+    }
+
+    using Handler = c4::yml::extra::ievt::EventHandlerInts<true>;
+    c4::yml::Callbacks cb;
+    cb.set_error_parse(error_parse_cb);
+    cb.set_error_basic(error_basic_cb);
+    Handler handler{cb};
+    c4::yml::ParseEngine<Handler> parser(&handler);
+
+    std::vector<char> buf(json.begin(), json.end());
+    c4::substr src = c4::to_substr(buf);
+    if(setjmp(g_err_jmp) != 0)
+    {
+        if(g_err_is_basic)
+            return 3;
+        std::printf("err %zu %zu %zu\n", g_err_ymlloc.offset, g_err_ymlloc.line, g_err_ymlloc.col);
+        return 0;
+    }
+    handler.reset(src);
+    parser.parse_json_in_place_ev("", src);
 
     const c4::yml::extra::ievt::Buffers b = handler.get_buffers();
     const size_t arena_used = handler.required_size_arena();
@@ -574,6 +646,9 @@ int main(int argc, char **argv)
     if(argc >= 2 && std::string(argv[1]) == "events")
         return events_main(argc, argv);
 
+    if(argc >= 2 && std::string(argv[1]) == "json")
+        return json_main(argc, argv);
+
     if(argc >= 2 && std::string(argv[1]) == "bench-ints")
         return bench_ints_main(argc, argv);
 
@@ -582,7 +657,7 @@ int main(int argc, char **argv)
 
     if(argc != 3 || std::string(argv[1]) != "emit")
     {
-        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events <hex-yaml>\n       oracle-cpp suite-events <hex-inputs-file>\n       oracle-cpp bench-ints <file> <inner>\n");
+        std::fprintf(stderr, "usage: oracle-cpp emit <file.yaml>\n       oracle-cpp filter <style> <indentation> <chomp> <hex-subject>\n       oracle-cpp events [default|unfiltered|resolve|resolve-all] <hex-yaml>\n       oracle-cpp json <hex-json>\n       oracle-cpp suite-events <hex-inputs-file>\n       oracle-cpp bench-ints <file> <inner>\n");
         return 2;
     }
     std::ifstream in(argv[2], std::ios::binary);

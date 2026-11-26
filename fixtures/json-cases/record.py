@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Record the C++ oracle baseline for the JSON parser corpus.
+
+Usage: python3 fixtures/json-cases/record.py [path-to-oracle-cpp]
+
+Reads manifest.txt, runs `oracle-cpp json <hex>` per case, and writes
+baseline.txt with one block per case.
+"""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def main():
+    oracle = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        HERE, "..", "..", "build-oracle", "oracle-cpp")
+    oracle = os.path.abspath(oracle)
+    if not os.path.isfile(oracle):
+        print(f"oracle binary not found: {oracle}", file=sys.stderr)
+        return 2
+    with open(os.path.join(HERE, "manifest.txt"), "r", encoding="ascii") as f:
+        lines = [l.rstrip("\n") for l in f if l.strip()]
+    out_path = os.path.join(HERE, "baseline.txt")
+    with open(out_path, "w", encoding="ascii") as out:
+        for line in lines:
+            name, subject = line.split(" ", 1)
+            res = subprocess.run([oracle, "json", subject],
+                                 capture_output=True, text=True, check=True)
+            out.write(f"case {name} {subject}\n")
+            out.write(res.stdout)
+    print(f"wrote {out_path}: {len(lines)} cases")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

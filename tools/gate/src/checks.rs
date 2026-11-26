@@ -114,6 +114,23 @@ pub fn phase2() -> Res<()> {
         ],
         &[],
     )?;
+    step("JSON parser differential vs recorded C++ baseline");
+    run(
+        cargo(),
+        &[
+            "test",
+            "-p",
+            "ryml",
+            "--test",
+            "json_diff",
+            "json_parser_vs_baseline",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ],
+        &[],
+    )?;
     step("YAML test-suite events (LF and CRLF)");
     let oracle = repo_root()?.join("build-oracle/oracle-cpp");
     if oracle.is_file() {
@@ -171,6 +188,23 @@ pub fn phase2() -> Res<()> {
                 "--test",
                 "events_diff",
                 "parser_vs_live_oracle",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            &[("RYML_ORACLE_BIN", oracle_str.as_str())],
+        )?;
+        step("JSON parser differential vs live C++ oracle");
+        run(
+            cargo(),
+            &[
+                "test",
+                "-p",
+                "ryml",
+                "--test",
+                "json_diff",
+                "json_vs_live_oracle",
                 "--",
                 "--ignored",
                 "--exact",

@@ -18,11 +18,288 @@
 #![allow(missing_docs)]
 
 use crate::evt::{Evt, prevstep};
-use crate::parse::engine::ParseError;
+use crate::parse::engine::{ParseError, ParserOptions};
 use crate::parse::state::{Flags, NPOS, State};
 use crate::{CapacityError, NodeId, NodeType, Origin, Span, Tree};
 use alloc::vec;
 use alloc::vec::Vec;
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+struct TagDirective {
+    handle: Span,
+    prefix: Span,
+    doc: u32,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for TagDirective {
+    fn default() -> Self {
+        TagDirective {
+            handle: Span::source(0, 0),
+            prefix: Span::source(0, 0),
+            doc: 0,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+struct TagCacheEntry {
+    tag: Span,
+    resolved: Span,
+    doc: u32,
+}
+
+/// Per-parse tag directives and resolved-tag cache (`TagDirectives` and
+/// `TagCache` in C++). Directive storage is global and capped at four entries;
+/// the document id on each entry provides the per-document lookup scope.
+#[cfg(feature = "alloc")]
+#[derive(Default)]
+struct TagState {
+    directives: [TagDirective; 4],
+    num_directives: usize,
+    cache: Vec<TagCacheEntry>,
+    curr_doc: u32,
+}
+
+#[cfg(feature = "alloc")]
+enum TagResolution {
+    Existing(Span),
+    Source(Span),
+    Owned(Vec<u8>),
+}
+
+#[cfg(feature = "alloc")]
+impl TagState {
+    fn add_directive(&mut self, handle: Span, prefix: Span) -> bool {
+        if self.num_directives == self.directives.len() {
+            return false;
+        }
+        self.directives[self.num_directives] = TagDirective {
+            handle,
+            prefix,
+            doc: self.curr_doc,
+        };
+        self.num_directives += 1;
+        true
+    }
+
+    fn end_doc(&mut self) {
+        self.curr_doc += 1;
+    }
+
+    fn lookup(&self, tag: &[u8], src: &[u8]) -> Option<TagDirective> {
+        for directive in &self.directives[..self.num_directives] {
+            let handle = span_bytes(directive.handle, src);
+            if !tag.starts_with(handle) {
+                continue;
+            }
+            if handle == b"!"
+                && (tag.starts_with(b"!!")
+                    || tag.starts_with(b"<")
+                    || tag.starts_with(b"!<")
+                    || is_custom_tag(tag))
+            {
+                continue;
+            }
+            if directive.doc == self.curr_doc {
+                return Some(*directive);
+            }
+        }
+        None
+    }
+
+    fn resolve(
+        &self,
+        tag: Span,
+        src: &[u8],
+        pos: crate::parse::state::Location,
+    ) -> Result<(TagResolution, bool), ParseError> {
+        let bytes = span_bytes(tag, src);
+        if let Some(found) = self
+            .cache
+            .iter()
+            .find(|entry| entry.doc == self.curr_doc && span_bytes(entry.tag, src) == bytes)
+        {
+            return Ok((TagResolution::Existing(found.resolved), false));
+        }
+        if bytes.starts_with(b"<") {
+            if !bytes.ends_with(b">") {
+                return Err(ParseError {
+                    pos,
+                    msg: "malformed tag",
+                });
+            }
+            return Ok((TagResolution::Source(tag), true));
+        }
+        if bytes.starts_with(b"!<") {
+            if !bytes.ends_with(b">") {
+                return Err(ParseError {
+                    pos,
+                    msg: "malformed tag",
+                });
+            }
+            return Ok((
+                TagResolution::Source(Span::new(tag.origin(), tag.start() + 1, tag.len() - 1)),
+                true,
+            ));
+        }
+        if bytes.starts_with(b"!!") {
+            if let Some(long) = standard_tag_long(&bytes[2..]) {
+                return Ok((TagResolution::Owned(long.to_vec()), true));
+            }
+        }
+
+        let (handle_len, prefix): (usize, &[u8]) = if let Some(directive) = self.lookup(bytes, src)
+        {
+            (
+                span_bytes(directive.handle, src).len(),
+                span_bytes(directive.prefix, src),
+            )
+        } else if bytes.starts_with(b"!!") {
+            (2, b"tag:yaml.org,2002:")
+        } else if is_custom_tag(bytes) {
+            return Err(ParseError {
+                pos,
+                msg: "tag without matching directive",
+            });
+        } else {
+            (1, b"!")
+        };
+        let rest = &bytes[handle_len..];
+        let mut resolved = Vec::with_capacity(prefix.len() + rest.len() + 2);
+        resolved.push(b'<');
+        resolved.extend_from_slice(prefix);
+        let mut pos_in_tag = 0;
+        while pos_in_tag < rest.len() {
+            let c = rest[pos_in_tag];
+            if !is_valid_tag_char(c) {
+                return Err(ParseError {
+                    pos,
+                    msg: "invalid tag",
+                });
+            }
+            if c == b'%' {
+                if pos_in_tag + 3 > rest.len() {
+                    return Err(ParseError {
+                        pos,
+                        msg: "invalid tag",
+                    });
+                }
+                let hi = hex_value(rest[pos_in_tag + 1]);
+                let lo = hex_value(rest[pos_in_tag + 2]);
+                let value = match (hi, lo) {
+                    (Some(hi), Some(lo)) => (hi << 4) | lo,
+                    _ => {
+                        return Err(ParseError {
+                            pos,
+                            msg: "invalid tag",
+                        });
+                    }
+                };
+                if value > 127 {
+                    return Err(ParseError {
+                        pos,
+                        msg: "invalid tag",
+                    });
+                }
+                resolved.push(value);
+                pos_in_tag += 3;
+            } else {
+                resolved.push(c);
+                pos_in_tag += 1;
+            }
+        }
+        resolved.push(b'>');
+        Ok((TagResolution::Owned(resolved), true))
+    }
+
+    fn cache(&mut self, tag: Span, resolved: Span) {
+        self.cache.push(TagCacheEntry {
+            tag,
+            resolved,
+            doc: self.curr_doc,
+        });
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn span_bytes(span: Span, src: &[u8]) -> &[u8] {
+    // Parser-created source spans are validated by the scanners and u32 source
+    // size check. Keeping resolution centralized preserves that invariant.
+    &src[span.start() as usize..span.start() as usize + span.len() as usize]
+}
+
+#[cfg(feature = "alloc")]
+fn is_custom_tag(tag: &[u8]) -> bool {
+    tag.len() > 2
+        && tag[0] == b'!'
+        && tag[1] != b'<'
+        && tag[1..]
+            .iter()
+            .position(|&c| c == b'!')
+            .is_some_and(|p| p > 0)
+}
+
+#[cfg(feature = "alloc")]
+fn standard_tag_long(tag: &[u8]) -> Option<&'static [u8]> {
+    let long: &'static [u8] = match tag {
+        b"map" => b"<tag:yaml.org,2002:map>",
+        b"omap" => b"<tag:yaml.org,2002:omap>",
+        b"pairs" => b"<tag:yaml.org,2002:pairs>",
+        b"set" => b"<tag:yaml.org,2002:set>",
+        b"seq" => b"<tag:yaml.org,2002:seq>",
+        b"binary" => b"<tag:yaml.org,2002:binary>",
+        b"bool" => b"<tag:yaml.org,2002:bool>",
+        b"float" => b"<tag:yaml.org,2002:float>",
+        b"int" => b"<tag:yaml.org,2002:int>",
+        b"merge" => b"<tag:yaml.org,2002:merge>",
+        b"null" => b"<tag:yaml.org,2002:null>",
+        b"str" => b"<tag:yaml.org,2002:str>",
+        b"timestamp" => b"<tag:yaml.org,2002:timestamp>",
+        b"value" => b"<tag:yaml.org,2002:value>",
+        b"yaml" => b"<tag:yaml.org,2002:yaml>",
+        _ => return None,
+    };
+    Some(long)
+}
+
+#[cfg(feature = "alloc")]
+fn is_valid_tag_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'-' | b'#'
+                | b';'
+                | b'/'
+                | b'?'
+                | b':'
+                | b'@'
+                | b'&'
+                | b'='
+                | b'+'
+                | b'$'
+                | b'_'
+                | b'.'
+                | b'~'
+                | b'*'
+                | b'\''
+                | b'('
+                | b')'
+                | b'%'
+        )
+}
+
+#[cfg(feature = "alloc")]
+fn hex_value(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// The event surface the parser drives (port of the `EventHandlerTree` /
 /// `EventHandlerInts` method set that the engine calls).
@@ -99,6 +376,23 @@ pub trait EventSink {
     /// Add a `%TAG` directive. Returns `false` when the directive table is
     /// full (`RYML_MAX_TAG_DIRECTIVES`), which is a parse error.
     fn add_directive_tag(&mut self, handle: Span, prefix: Span) -> bool;
+    /// Resolve `tag` against the current document's directives, caching the
+    /// result (`ParseEngine::_resolve_tag`). The error position is the
+    /// parser's position after scanning the tag.
+    #[cfg(feature = "alloc")]
+    fn resolve_tag(
+        &mut self,
+        tag: Span,
+        src: &[u8],
+        pos: crate::parse::state::Location,
+    ) -> Result<Span, ParseError>;
+
+    /// Snapshot the source's newline offsets before parsing mutates it
+    /// (`ParseEngine::_prepare_locations`). `enabled == false` clears any
+    /// snapshot from a previous parse.
+    fn prepare_locations(&mut self, _src: &[u8], _enabled: bool) -> Result<(), ParseError> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,8 +468,7 @@ pub struct IntsHandler {
     arena: Vec<u8>,
     arena_pos: usize,
     evt_prev: i32,
-    curr_doc: u32,
-    tag_directives: usize,
+    tags: TagState,
 }
 
 #[cfg(feature = "alloc")]
@@ -199,8 +492,7 @@ impl IntsHandler {
             arena: Vec::new(),
             arena_pos: 0,
             evt_prev: 0,
-            curr_doc: 0,
-            tag_directives: 0,
+            tags: TagState::default(),
         }
     }
 
@@ -509,7 +801,7 @@ impl EventSink for IntsHandler {
         if pop_on_end_doc(&self.stack) {
             stack_pop(&mut self.stack);
         }
-        self.curr_doc += 1;
+        self.tags.end_doc();
     }
     fn begin_doc_expl(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::BDOC | Evt::EXPL);
@@ -522,7 +814,7 @@ impl EventSink for IntsHandler {
         if pop_on_end_doc(&self.stack) {
             stack_pop(&mut self.stack);
         }
-        self.curr_doc += 1;
+        self.tags.end_doc();
     }
 
     fn begin_map_key_flow(&mut self) -> Result<(), ParseError> {
@@ -714,16 +1006,34 @@ impl EventSink for IntsHandler {
         self.send_str(version, Evt::YAML);
     }
     fn add_directive_tag(&mut self, handle: Span, prefix: Span) -> bool {
-        // C++ stores the directive in a four-entry table, even before tag
-        // resolution exists. Exceeding it is an observable parse error.
-        const MAX_TAG_DIRECTIVES: usize = 4;
-        if self.tag_directives >= MAX_TAG_DIRECTIVES {
+        if !self.tags.add_directive(handle, prefix) {
             return false;
         }
-        self.tag_directives += 1;
         self.send_str(handle, Evt::TAGH);
         self.send_str(prefix, Evt::TAGP);
         true
+    }
+    fn resolve_tag(
+        &mut self,
+        tag: Span,
+        src: &[u8],
+        pos: crate::parse::state::Location,
+    ) -> Result<Span, ParseError> {
+        let (resolution, cache) = self.tags.resolve(tag, src, pos)?;
+        let resolved = match resolution {
+            TagResolution::Existing(span) => span,
+            TagResolution::Source(span) => span,
+            TagResolution::Owned(bytes) => {
+                let span = self.alloc_arena_impl(bytes.len());
+                let start = span.start() as usize;
+                self.arena[start..start + bytes.len()].copy_from_slice(&bytes);
+                span
+            }
+        };
+        if cache {
+            self.tags.cache(tag, resolved);
+        }
+        Ok(resolved)
     }
 }
 
@@ -750,7 +1060,7 @@ impl IntsHandler {
 pub struct TreeHandler {
     tree: Tree,
     stack: Vec<State>,
-    tag_directives: usize,
+    tags: TagState,
 }
 
 impl TreeHandler {
@@ -765,7 +1075,7 @@ impl TreeHandler {
         Ok(TreeHandler {
             tree,
             stack,
-            tag_directives: 0,
+            tags: TagState::default(),
         })
     }
 
@@ -773,6 +1083,16 @@ impl TreeHandler {
     /// [`Tree::set_source`] when source spans need to be resolved.
     pub fn into_tree(self) -> Tree {
         self.tree
+    }
+
+    /// Reserve node slots from the source when the options ask for it
+    /// (C++ `reserve_from_source_`). Called before parsing starts.
+    pub fn reserve_from_source(
+        &mut self,
+        src: &[u8],
+        opts: ParserOptions,
+    ) -> Result<(), CapacityError> {
+        crate::parse::estimate::reserve_from_source(&mut self.tree, src, opts)
     }
 
     #[inline(always)]
@@ -939,6 +1259,7 @@ impl EventSink for TreeHandler {
             self.remove_speculative();
             self.pop_impl();
         }
+        self.tags.end_doc();
     }
     fn begin_doc_expl(&mut self) -> Result<(), ParseError> {
         if self.tree.node(NodeId::ROOT).ty().is_stream() {
@@ -964,6 +1285,7 @@ impl EventSink for TreeHandler {
         if pop_on_end_doc(&self.stack) {
             self.pop_impl();
         }
+        self.tags.end_doc();
     }
 
     fn begin_map_key_flow(&mut self) -> Result<(), ParseError> {
@@ -1113,13 +1435,44 @@ impl EventSink for TreeHandler {
         self.enable(NodeType::VALTAG);
     }
     fn add_directive_yaml(&mut self, _version: Span) {}
-    fn add_directive_tag(&mut self, _handle: Span, _prefix: Span) -> bool {
-        const MAX_TAG_DIRECTIVES: usize = 4;
-        if self.tag_directives >= MAX_TAG_DIRECTIVES {
-            return false;
+    fn add_directive_tag(&mut self, handle: Span, prefix: Span) -> bool {
+        self.tags.add_directive(handle, prefix)
+    }
+    fn resolve_tag(
+        &mut self,
+        tag: Span,
+        src: &[u8],
+        pos: crate::parse::state::Location,
+    ) -> Result<Span, ParseError> {
+        let (resolution, cache) = self.tags.resolve(tag, src, pos)?;
+        let resolved = match resolution {
+            TagResolution::Existing(span) => span,
+            TagResolution::Source(span) => span,
+            TagResolution::Owned(bytes) => {
+                let span = self.tree.arena_alloc(bytes.len()).map_err(|_| ParseError {
+                    pos,
+                    msg: "could not grow arena",
+                })?;
+                let start = span.start() as usize;
+                self.tree.arena_mut()[start..start + bytes.len()].copy_from_slice(&bytes);
+                span
+            }
+        };
+        if cache {
+            self.tags.cache(tag, resolved);
         }
-        self.tag_directives += 1;
-        true
+        Ok(resolved)
+    }
+
+    fn prepare_locations(&mut self, src: &[u8], enabled: bool) -> Result<(), ParseError> {
+        if enabled {
+            self.tree
+                .prepare_locations(src)
+                .map_err(|_| self.error("could not allocate location table"))
+        } else {
+            self.tree.clear_locations();
+            Ok(())
+        }
     }
 }
 

@@ -119,6 +119,12 @@ impl ParserOptions {
     pub const fn estimate_capacity(self, enabled: bool) -> Self {
         self.set_flag(enabled, Self::ESTIMATE_CAPACITY)
     }
+    /// Set the source size from which capacity estimation kicks in
+    /// (C++ default: 128 KiB). The getter is [`Self::estimate_capacity_min_size`].
+    pub const fn with_estimate_min_size(mut self, min_size: usize) -> Self {
+        self.estimate_capacity_min_size = min_size;
+        self
+    }
     /// Select the style recorded for multiline flow containers.
     pub fn flow_ml_style(mut self, style: NodeType) -> Self {
         self.flow_ml_style = style & NodeType::FLOW_MLX;
@@ -311,7 +317,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
     pub fn parse(&mut self) -> Result<(), ParseError> {
         self.handler.start_parse();
         self.handler.begin_stream();
-        self.reset();
+        self.reset()?;
         while !self.finished_file() {
             self.scan_line();
             while !self.finished_line() {
@@ -344,6 +350,36 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             if self.finished_file() {
                 break; // it may have finished because of multiline blocks
+            }
+            self.line_ended();
+        }
+        self.end_stream()?;
+        self.handler.finish_parse();
+        Ok(())
+    }
+
+    /// `parse_json_in_place_ev`: parse the whole source with the dedicated
+    /// JSON state handlers. JSON mode has no directives, annotations, block
+    /// scalars or implicit maps; it dispatches only on seq/map/unknown.
+    pub fn parse_json(&mut self) -> Result<(), ParseError> {
+        self.handler.start_parse();
+        self.handler.begin_stream();
+        self.reset()?;
+        while !self.finished_file() {
+            self.scan_line();
+            while !self.finished_line() {
+                if self.has_any(Flags::RSEQ) {
+                    self.handle_seq_json()?;
+                } else if self.has_any(Flags::RMAP) {
+                    self.handle_map_json()?;
+                } else if self.has_any(Flags::RUNK) {
+                    self.handle_unk_json()?;
+                } else {
+                    return Err(self.err("internal error"));
+                }
+            }
+            if self.finished_file() {
+                break;
             }
             self.line_ended();
         }
@@ -459,7 +495,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
         self.prev_val_end = self.cur().pos.line;
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), ParseError> {
         self.pending_anchors = PendingAnnotations::default();
         self.pending_tags = PendingAnnotations::default();
         self.has_directives_yaml = false;
@@ -470,6 +506,10 @@ impl<'a, H: EventSink> Parser<'a, H> {
         self.bom_len = 0;
         self.encoding = Encoding::Nobom;
         self.bom_line = 0;
+        // Snapshot locations before parsing mutates the source in place.
+        self.handler
+            .prepare_locations(&*self.src, self.opts.locations_enabled())?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1336,11 +1376,19 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             self.line_progressed(t.len);
             let orig = t;
+            let resolved = Span::source(t.off as u32, t.len as u32);
+            #[cfg(feature = "alloc")]
+            let resolved = if self.opts.resolve_tags_all_enabled()
+                || (self.opts.resolve_tags_enabled()
+                    && is_custom_tag_bytes(&self.src[t.off..t.off + t.len]))
+            {
+                let pos = self.cur().pos;
+                self.handler.resolve_tag(resolved, self.src, pos)?
+            } else {
+                resolved
+            };
             self.maybe_skip_whitespace_tokens();
-            Ok((
-                Span::source(t.off as u32, t.len as u32),
-                Span::source(orig.off as u32, orig.len as u32),
-            ))
+            Ok((resolved, Span::source(orig.off as u32, orig.len as u32)))
         }
     }
 
@@ -2034,6 +2082,102 @@ impl<'a, H: EventSink> Parser<'a, H> {
             scalar,
             needs_filter,
         }))
+    }
+
+    /// `_starts_special_json_scalar`: only lowercase `false`, `true`
+    /// and `null` are recognized.
+    fn starts_special_json_scalar(&self, s: Sub) -> usize {
+        let bytes = &self.src[s.off..s.off + s.len];
+        if bytes.starts_with(b"false") {
+            5
+        } else if bytes.starts_with(b"true") {
+            4
+        } else if bytes.starts_with(b"null") {
+            4
+        } else {
+            0
+        }
+    }
+
+    /// `_scan_scalar_seq_json`: scan one JSON sequence scalar on the current
+    /// line, with the special-scalar delimiter check before the generic scan.
+    fn scan_scalar_seq_json(&mut self) -> Option<ScannedScalar> {
+        let s = self.cur().line_contents.rem;
+        if s.len == 0 {
+            return None;
+        }
+        match self.src[s.off] {
+            b']' | b'{' | b',' => return None,
+            _ => {}
+        }
+        let special = self.starts_special_json_scalar(s);
+        if special > 0 {
+            let next = if s.len > special {
+                self.src[s.off + special]
+            } else {
+                b','
+            };
+            if matches!(next, b',' | b']' | b' ' | b'\n' | b'\t' | b'\r') {
+                self.line_progressed(special);
+                return Some(ScannedScalar {
+                    scalar: s.first(special),
+                    needs_filter: false,
+                });
+            }
+            return None;
+        }
+        let mut i = 0;
+        while i < s.len {
+            match self.src[s.off + i] {
+                b',' | b']' | b' ' | b'\t' => break,
+                _ => i += 1,
+            }
+        }
+        self.line_progressed(i);
+        Some(ScannedScalar {
+            scalar: s.first(i),
+            needs_filter: false,
+        })
+    }
+
+    /// `_scan_scalar_map_json`: the map variant, which additionally rejects
+    /// an empty scalar.
+    fn scan_scalar_map_json(&mut self) -> Option<ScannedScalar> {
+        let s = self.cur().line_contents.rem;
+        if s.len == 0 {
+            return None;
+        }
+        let special = self.starts_special_json_scalar(s);
+        if special > 0 {
+            let next = if s.len > special {
+                self.src[s.off + special]
+            } else {
+                b','
+            };
+            if matches!(next, b',' | b'}' | b' ' | b'\n' | b'\t' | b'\r') {
+                self.line_progressed(special);
+                return Some(ScannedScalar {
+                    scalar: s.first(special),
+                    needs_filter: false,
+                });
+            }
+            return None;
+        }
+        let mut i = 0;
+        while i < s.len {
+            match self.src[s.off + i] {
+                b',' | b'}' | b' ' | b'\t' => break,
+                _ => i += 1,
+            }
+        }
+        if i == 0 {
+            return None;
+        }
+        self.line_progressed(i);
+        Some(ScannedScalar {
+            scalar: s.first(i),
+            needs_filter: false,
+        })
     }
 
     fn scan_scalar_plain_seq(&mut self) -> Result<Option<ScannedScalar>, ParseError> {
@@ -3192,6 +3336,249 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             self.flow_again("missing terminating }")?;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // JSON handlers
+    // -----------------------------------------------------------------------
+
+    fn handle_seq_json(&mut self) -> Result<(), ParseError> {
+        loop {
+            self.handle_flow_skip_whitespace();
+            if self.cur().line_contents.rem.len == 0 {
+                self.flow_again("missing terminating ]")?;
+                continue;
+            }
+            let first = self.src[self.cur().line_contents.rem.off];
+            if self.has_any(Flags::RVAL) {
+                match first {
+                    b'"' => {
+                        let sc = self.scan_scalar_dquot()?;
+                        let filtered = self.filter_val_dquot(sc)?;
+                        self.handler.set_val_scalar_dquoted(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                    }
+                    b'[' => {
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                        self.handler.begin_seq_val_flow()?;
+                        self.addrem_flags(Flags::RVAL, Flags::RNXT);
+                        self.line_progressed(1);
+                    }
+                    b'{' => {
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                        self.handler.begin_map_val_flow()?;
+                        self.addrem_flags(
+                            Flags::RMAP | Flags::RKEY,
+                            Flags::RSEQ | Flags::RVAL | Flags::RNXT,
+                        );
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    b']' => {
+                        self.rem_flags(Flags::RSEQ);
+                        self.end_seq_flow()?;
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    _ => {
+                        let Some(sc) = self.scan_scalar_seq_json() else {
+                            return Err(self.err("parse error"));
+                        };
+                        let indref = self.cur().indref;
+                        let filtered = self.filter_val_plain(sc, indref)?;
+                        self.handler.set_val_scalar_plain(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                    }
+                }
+            } else {
+                match first {
+                    b',' => {
+                        self.addrem_flags(Flags::RVAL, Flags::RNXT);
+                        self.handler.add_sibling()?;
+                        self.line_progressed(1);
+                    }
+                    b']' => {
+                        self.end_seq_flow()?;
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    _ => return Err(self.err("parse error")),
+                }
+            }
+            self.flow_again("missing terminating ]")?;
+        }
+    }
+
+    fn handle_map_json(&mut self) -> Result<(), ParseError> {
+        loop {
+            self.handle_flow_skip_whitespace();
+            if self.cur().line_contents.rem.len == 0 {
+                self.flow_again("missing terminating }")?;
+                continue;
+            }
+            let first = self.src[self.cur().line_contents.rem.off];
+            if self.has_any(Flags::RKEY) {
+                match first {
+                    b'"' => {
+                        let sc = self.scan_scalar_dquot()?;
+                        let filtered = self.filter_key_dquot(sc)?;
+                        self.handler.set_key_scalar_dquoted(filtered);
+                        self.addrem_flags(Flags::RKCL, Flags::RKEY);
+                    }
+                    b'}' => {
+                        self.end_map_flow()?;
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    _ => return Err(self.err("parse error")),
+                }
+            } else if self.has_any(Flags::RVAL) {
+                match first {
+                    b'"' => {
+                        let sc = self.scan_scalar_dquot()?;
+                        let filtered = self.filter_val_dquot(sc)?;
+                        self.handler.set_val_scalar_dquoted(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                    }
+                    b'[' => {
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                        self.handler.begin_seq_val_flow()?;
+                        let ind = self.parent_ref().indref;
+                        self.set_indentation(ind);
+                        self.addrem_flags(Flags::RSEQ | Flags::RVAL, Flags::RMAP | Flags::RNXT);
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    b'{' => {
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                        self.handler.begin_map_val_flow()?;
+                        let ind = self.parent_ref().indref;
+                        self.set_indentation(ind);
+                        self.addrem_flags(Flags::RKEY, Flags::RNXT);
+                        self.line_progressed(1);
+                    }
+                    _ => {
+                        let Some(sc) = self.scan_scalar_map_json() else {
+                            return Err(self.err("parse error"));
+                        };
+                        let indref = self.cur().indref;
+                        let filtered = self.filter_val_plain(sc, indref)?;
+                        self.handler.set_val_scalar_plain(filtered);
+                        self.addrem_flags(Flags::RNXT, Flags::RVAL);
+                    }
+                }
+            } else if self.has_any(Flags::RKCL) {
+                if first == b':' {
+                    self.addrem_flags(Flags::RVAL, Flags::RKCL);
+                    self.line_progressed(1);
+                } else {
+                    return Err(self.err("parse error"));
+                }
+            } else if self.has_any(Flags::RNXT) {
+                match first {
+                    b',' => {
+                        self.handler.add_sibling()?;
+                        self.addrem_flags(Flags::RKEY, Flags::RNXT);
+                        self.line_progressed(1);
+                    }
+                    b'}' => {
+                        self.end_map_flow()?;
+                        self.line_progressed(1);
+                        return Ok(());
+                    }
+                    _ => return Err(self.err("parse error")),
+                }
+            } else {
+                return Err(self.err("internal error"));
+            }
+            self.flow_again("missing terminating }")?;
+        }
+    }
+
+    fn handle_unk_json(&mut self) -> Result<(), ParseError> {
+        self.maybe_skip_comment()?;
+        let rem = self.cur().line_contents.rem;
+        if rem.len == 0 {
+            return Ok(());
+        }
+        let pos = rem.first_not_of(self.src, " \t");
+        if pos != 0 {
+            let pos = if pos == NPOS { rem.len } else { pos };
+            self.line_progressed(pos);
+            if self.cur().line_contents.rem.len == 0 {
+                return Ok(());
+            }
+        }
+        let rem = self.cur().line_contents.rem;
+        let first = self.src[rem.off];
+        if first == b'[' {
+            self.check_trailing_doc_token()?;
+            self.maybe_begin_doc()?;
+            self.handler.begin_seq_val_flow()?;
+            self.addrem_flags(
+                Flags::RSEQ | Flags::RFLOW | Flags::RVAL,
+                Flags::RUNK | Flags::RTOP | Flags::RDOC,
+            );
+            let ind = self.cur().line_contents.current_col_of(rem);
+            self.set_indentation(ind);
+            self.doc_empty = false;
+            self.line_progressed(1);
+        } else if first == b'{' {
+            self.check_trailing_doc_token()?;
+            self.maybe_begin_doc()?;
+            self.handler.begin_map_val_flow()?;
+            self.addrem_flags(
+                Flags::RMAP | Flags::RFLOW | Flags::RKEY,
+                Flags::RVAL | Flags::RTOP | Flags::RUNK | Flags::RDOC,
+            );
+            let ind = self.cur().line_contents.current_col_of(rem);
+            self.set_indentation(ind);
+            self.doc_empty = false;
+            self.line_progressed(1);
+        } else if self.handle_bom()? {
+            // JSON mode does not record the BOM line.
+        } else {
+            self.maybe_skip_whitespace_tokens();
+            let s = self.cur().line_contents.rem;
+            if s.len == 0 {
+                return Ok(());
+            }
+            let startindent = self.cur().line_contents.indentation;
+            match self.src[s.off] {
+                b'"' => {
+                    self.check_trailing_doc_token()?;
+                    self.maybe_begin_doc()?;
+                    self.add_flags(Flags::RDOC);
+                    self.doc_empty = false;
+                    let sc = self.scan_scalar_dquot()?;
+                    let filtered = self.filter_val_dquot(sc)?;
+                    if !self.maybe_scan_following_colon() {
+                        self.annotate_val()?;
+                        self.handler.set_val_scalar_dquoted(filtered);
+                    } else {
+                        return Err(self.err("parse error"));
+                    }
+                }
+                _ => {
+                    if let Some(sc) = self.scan_scalar_plain_unk()? {
+                        self.check_trailing_doc_token()?;
+                        self.maybe_begin_doc()?;
+                        self.add_flags(Flags::RDOC);
+                        self.doc_empty = false;
+                        if !self.maybe_scan_following_colon() {
+                            self.annotate_val()?;
+                            let filtered = self.filter_val_plain(sc, startindent)?;
+                            self.handler.set_val_scalar_plain(filtered);
+                        } else {
+                            return Err(self.err("parse error"));
+                        }
+                    } else {
+                        return Err(self.err("parse error"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -5152,6 +5539,17 @@ fn isdirective(s: Sub, buf: &[u8], dir: &str) -> bool {
     }
 }
 
+#[cfg(feature = "alloc")]
+fn is_custom_tag_bytes(tag: &[u8]) -> bool {
+    tag.len() > 2
+        && tag[0] == b'!'
+        && tag[1] != b'<'
+        && tag[1..]
+            .iter()
+            .position(|&c| c == b'!')
+            .is_some_and(|p| p > 0)
+}
+
 fn is_valid_tag_handle(handle: Sub, buf: &[u8]) -> bool {
     // YAML tag handle: '!', '!!', or '!name!' where name is an
     // ASCII alphanumeric or '-'.
@@ -5193,6 +5591,28 @@ pub fn parse_in_place<H: EventSink>(
     }
     let mut parser = Parser::new(sink, src, opts);
     parser.parse()?;
+    Ok(parser.into_handler())
+}
+
+/// Scan the given source into integer events through `sink` using the JSON
+/// engine (`parse_json_in_place_ev`).
+pub fn parse_json_in_place<H: EventSink>(
+    sink: H,
+    src: &mut [u8],
+    opts: ParserOptions,
+) -> Result<H, ParseError> {
+    if src.len() > u32::MAX as usize {
+        return Err(ParseError {
+            pos: Location {
+                offset: 0,
+                line: 1,
+                col: 1,
+            },
+            msg: "source is too large",
+        });
+    }
+    let mut parser = Parser::new(sink, src, opts);
+    parser.parse_json()?;
     Ok(parser.into_handler())
 }
 

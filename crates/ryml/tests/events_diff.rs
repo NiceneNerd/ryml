@@ -15,7 +15,37 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use ryml::parse;
+use ryml::parse::{self, ParserOptions};
+
+#[derive(Clone, Copy)]
+enum EventOptions {
+    Default,
+    Unfiltered,
+    Resolve,
+    ResolveAll,
+}
+
+impl EventOptions {
+    fn parser(self) -> ParserOptions {
+        match self {
+            EventOptions::Default => ParserOptions::default(),
+            EventOptions::Unfiltered => ParserOptions::default().scalar_filtering(false),
+            EventOptions::Resolve => ParserOptions::default().resolve_tags(true),
+            EventOptions::ResolveAll => ParserOptions::default()
+                .resolve_tags(true)
+                .resolve_tags_all(true),
+        }
+    }
+
+    fn oracle_arg(self) -> Option<&'static str> {
+        match self {
+            EventOptions::Default => None,
+            EventOptions::Unfiltered => Some("unfiltered"),
+            EventOptions::Resolve => Some("resolve"),
+            EventOptions::ResolveAll => Some("resolve-all"),
+        }
+    }
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -54,8 +84,8 @@ fn decode_hex(s: &str) -> Vec<u8> {
 }
 
 /// Render a parse result in exactly the oracle's `events` output format.
-fn render(yaml: &[u8]) -> String {
-    match parse::parse_events(yaml) {
+fn render(yaml: &[u8], opts: EventOptions) -> String {
+    match parse::parse_events_with(yaml, opts.parser()) {
         Ok(dump) => {
             let mut out = String::new();
             out.push_str("ok\n");
@@ -184,12 +214,13 @@ fn validate_baseline_identity() {
     );
 }
 
-fn oracle_events(bin: &str, yaml: &[u8]) -> String {
-    let out = Command::new(bin)
-        .arg("events")
-        .arg(hex(yaml))
-        .output()
-        .expect("run oracle");
+fn oracle_events(bin: &str, yaml: &[u8], opts: EventOptions) -> String {
+    let mut cmd = Command::new(bin);
+    cmd.arg("events");
+    if let Some(mode) = opts.oracle_arg() {
+        cmd.arg(mode);
+    }
+    let out = cmd.arg(hex(yaml)).output().expect("run oracle");
     assert!(
         out.status.success(),
         "oracle failed for {}: {}",
@@ -199,8 +230,8 @@ fn oracle_events(bin: &str, yaml: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn render_isolated(yaml: &[u8]) -> String {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(yaml))) {
+fn render_isolated(yaml: &[u8], opts: EventOptions) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(yaml, opts))) {
         Ok(output) => output,
         Err(payload) => {
             let message = payload
@@ -213,12 +244,12 @@ fn render_isolated(yaml: &[u8]) -> String {
     }
 }
 
-fn check_against(reference: impl Fn(&Case) -> String, label: &str) {
+fn check_against(reference: impl Fn(&Case) -> String, label: &str, opts: EventOptions) {
     let cases = load_manifest();
     let mut failures = Vec::new();
     for case in &cases {
         let expected = reference(case);
-        let actual = render_isolated(&case.yaml);
+        let actual = render_isolated(&case.yaml, opts);
         if actual != expected {
             failures.push(format!(
                 "=== {}\n--- yaml: {:?}\n--- expected:\n{}\n--- actual:\n{}",
@@ -272,6 +303,7 @@ fn parser_vs_baseline() {
                 .clone()
         },
         "parser vs recorded C++ baseline",
+        EventOptions::Default,
     );
 }
 
@@ -283,7 +315,43 @@ fn parser_vs_live_oracle() {
         return;
     };
     check_against(
-        |case| oracle_events(&bin, &case.yaml),
+        |case| oracle_events(&bin, &case.yaml, EventOptions::Default),
         "parser vs live C++ oracle",
+        EventOptions::Default,
+    );
+}
+
+fn check_live_options(opts: EventOptions, label: &str) {
+    let Ok(bin) = std::env::var("RYML_ORACLE_BIN") else {
+        eprintln!("{label}: RYML_ORACLE_BIN not set, skipping");
+        return;
+    };
+    check_against(|case| oracle_events(&bin, &case.yaml, opts), label, opts);
+}
+
+#[test]
+#[ignore = "Phase 2 option differential; run through `gate phase-2`"]
+fn unfiltered_live_oracle() {
+    check_live_options(
+        EventOptions::Unfiltered,
+        "unfiltered parser vs live C++ oracle",
+    );
+}
+
+#[test]
+#[ignore = "Phase 2 option differential; run through `gate phase-2`"]
+fn resolve_live_oracle() {
+    check_live_options(
+        EventOptions::Resolve,
+        "custom-tag-resolving parser vs live C++ oracle",
+    );
+}
+
+#[test]
+#[ignore = "Phase 2 option differential; run through `gate phase-2`"]
+fn resolve_all_live_oracle() {
+    check_live_options(
+        EventOptions::ResolveAll,
+        "all-tag-resolving parser vs live C++ oracle",
     );
 }

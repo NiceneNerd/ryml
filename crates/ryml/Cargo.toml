@@ -35,6 +35,16 @@ name = "tree_parse"
 path = "tests/tree_parse.rs"
 required-features = ["alloc"]
 
+[[test]]
+name = "json_diff"
+path = "tests/json_diff.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "locations"
+path = "tests/locations.rs"
+required-features = ["alloc"]
+
 [lints.rust]
 missing_docs = "deny"
 

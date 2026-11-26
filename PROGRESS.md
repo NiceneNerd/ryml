@@ -26,10 +26,10 @@ unpublishing of the old crate.
 
 | Item | State |
 |---|---|
-| Phase | **Phase 2 — parser through integer events: GATE GREEN** (slices 1-5 landed: flow, block, documents/comments/BOM, all scalar styles, `RSEQIMAP`; slices 6-8 partially covered — tag resolution options, the JSON entry point and location/capacity estimation remain) |
-| Last passing gate | `cargo run -p gate -- phase-2` — phase-0 checks, phase-1 filter differential + storage microbenchmarks, strict parser differential vs the recorded baseline **and** the live C++ oracle (1952/1952 cases byte-identical, including `AREN`), YAML test-suite events (6656/6656 parts, oracle-arbitrated, 2508 oracle-vs-suite deviations documented), and the §9.3 parser checkpoint. |
-| Next | Phase 2 slices 6-8: `resolve_tags`/`resolve_tags_all` tag resolution, the JSON entry point (`parse_json_in_place_ev`), source locations and capacity estimation, `scalar_filtering(false)`. |
-| Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus: plain-block Rust/C++ ≈ 0.88-0.89, JSON-shaped ≈ 0.55-0.57, two-case geomean ≈ 0.69-0.71 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. Re-run after the JSON path lands. |
+| Phase | **Phase 2 — parser through integer events: COMPLETE, GATE GREEN** (slices 1-8 landed: flow, block, documents/comments/BOM, all scalar styles, `RSEQIMAP`, tag resolution options, the JSON entry point, source locations, capacity estimation, `scalar_filtering(false)`) |
+| Last passing gate | `cargo run -p gate -- phase-2` — phase-0 checks, phase-1 filter differential + storage microbenchmarks, strict parser differential vs the recorded baseline **and** the live C++ oracle (1952/1952 cases byte-identical in default, unfiltered, resolve and resolve-all modes, including `AREN`), JSON differential (80/80 vs baseline and live oracle), YAML test-suite events (6656/6656 parts, oracle-arbitrated, 2508 oracle-vs-suite deviations documented), location tests (13 ported `test_location.cpp` cases), capacity/`scalar_filtering(false)` tree tests, and the §9.3 parser checkpoint. |
+| Next | Phase 3: tree handler + tree API, starting with an oracle canonical DFS `tree-dump` mode for structural comparison. |
+| Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus (pinned-CPU re-run): plain-block Rust/C++ ≈ 0.90, JSON-shaped ≈ 0.58-0.75, two-case geomean ≈ 0.79-0.82 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. |
 | Oracle pin check | `cargo run -p gate -- pin` |
 | Unsafe policy check | `cargo run -p gate -- unsafe` |
 | Publish-readiness check | `cargo run -p gate -- package` |
@@ -53,12 +53,16 @@ unpublishing of the old crate.
 - `crates/ryml/src/parse/` — Phase 2 parser: state/stack
   (`state.rs`), SWAR byte scanning (`swar.rs`), integer-event sink
   (`handler.rs`), owning tree sink (`handler.rs`, `TreeHandler`) and the engine
-  (`engine.rs`). Slices 1-5 are landed: flow and block sequences/maps
+  (`engine.rs`). Slices 1-8 are landed: flow and block sequences/maps
   (indentation pops, `indref`, more-indented handling, explicit `?` keys and
   key colons), plain/quoted/block (literal and folded) scalars with all four
-  filters, annotations, `handle_usty`, and `RSEQIMAP` implicit maps in flow
-  sequences. Tag resolution options, the JSON entry point and
-  location/capacity estimation remain.
+  filters, annotations, `handle_usty`, `RSEQIMAP` implicit maps in flow
+  sequences, tag resolution (`resolve_tags`/`resolve_tags_all` with the
+  directive table, tag cache and arena-copied resolutions), the dedicated
+  JSON engine (`parse_json*`, with `json <hex>` oracle mode), source
+  locations (`ParserOptions::locations`, `Tree::location`/`val_location`),
+  tree capacity estimation (`estimate_tree_capacity` +
+  `reserve_from_source`), and `scalar_filtering(false)`.
 - `tools/gate` — the per-phase gate command (`phase-0`, `phase-1`, `phase-2`,
   `scan`, `pin`, `unsafe`, `package`).
 - `tools/oracle-cpp` — C++ differential oracle (CMake, builds the submodule).
@@ -66,7 +70,8 @@ unpublishing of the old crate.
   <chomp> <hex-subject>` (all four filter modes; zero-capacity runs report
   the required length; syntax errors longjmp to an `err` line; srcdst runs
   carry 4 KiB guard slack because release-mode C++ `set_at` writes
-  unguarded), and `events <hex-yaml>` (strict integer-event stream).
+  unguarded), `events [default|unfiltered|resolve|resolve-all] <hex-yaml>`
+  (strict integer-event stream) and `json <hex-json>` (JSON event stream).
 - `fixtures/parse-cases/` — 1952-case deterministic engine/synthetic corpus
   with a recorded event baseline; `tests/events_diff.rs` validates baseline
   identity and compares per case, with isolated case failures, against the
@@ -132,20 +137,37 @@ publish-readiness → 8 `serde-ryml` (separate repo, D20) → 9 optional extras.
 3. Update this ledger when a gate passes: set the phase, the last passing
    gate, and any open regressions.
 
-Next up (Phase 2 residue, in order):
-- Slice 6 remainder: retain tag directives per document in the event sink
-  (currently only counted) and port `TagDirectives::resolve` +
-  `_resolve_tag` (`is_custom_tag`, `to_tag`/`from_tag_long`,
-  `transform_tag`, `TagCache`) so `ParserOptions::resolve_tags` /
-  `resolve_tags_all` stop being no-ops.
-- Slice 7: `parse_json_in_place_ev` (`_handle_seq_json`, `_handle_map_json`,
-  `_handle_unk_json`) plus the public `parse_json*` entry points, and a
-  `json` mode in the oracle differential.
-- Slice 8: capacity estimation (`estimate_capacity`), source locations on the
-  public tree API, and a `scalar_filtering(false)` differential variant.
-Then Phase 3 (tree handler + tree API).
+Next up (Phase 3, tree handler + tree API):
+- Oracle canonical DFS `tree-dump <hex-yaml>` mode (structural comparison,
+  not emitter-based).
+- Complete `TreeHandler` semantics vs C++ `event_handler_tree.hpp`, then
+  lookup/iteration/accessors, mutation/duplication/reorder, reuse, typed
+  scalar reading, and hierarchy/span property tests. Cross-tree duplication
+  copies scalar bytes into the destination arena; same-tree duplication may
+  reuse spans.
 
 ## Log
+
+- 2026-11-25 — **Phase 2 complete; phase-2 gate green.** Slices 6-8 landed:
+  tag resolution in the engine (`resolve_tags`/`resolve_tags_all`, per-document
+  directive table + tag cache, arena-copied resolved tags; unfiltered,
+  custom-tag and all-tag differentials each 1952/1952 vs the live oracle), the
+  dedicated JSON engine (`parse_json*` entry points, JSON seq/map/unk
+  handlers and scalar scanners; `json <hex>` oracle mode; `fixtures/json-cases`
+  80-case corpus, 80/80 vs baseline and live oracle, wired into `gate
+  phase-2`), source locations (`ParserOptions::locations` snapshots newline
+  offsets from the pre-filter source; `Tree::location`/`val_location` port the
+  C++ fallback chain; 13 `test_location.cpp` cases ported in
+  `tests/locations.rs`), tree capacity estimation (SWAR
+  `estimate_tree_capacity` + 4x16 KiB sampled estimator + 25%-margin
+  `reserve_from_source`, wired into `parse_tree_with`/`parse_json_tree_with`;
+  unit-tested against `test_parser.cpp` counts) and `scalar_filtering(false)`
+  tree coverage in `tests/tree_parse.rs`. `parse_events` now checks the source
+  size like `parse_events_with`. §9.3 re-run after slice 8: plain-block 0.90,
+  JSON-shaped 0.58-0.75, geomean 0.79-0.82 (pinned-CPU; shared-VM runs showed
+  up to 1.08 plain-block, still under the 1.10 limit) — PASS. Smell-scan
+  renames applied (4+-underscore identifiers). `gate phase-2` and `gate
+  phase-1` both green end to end.
 
 - 2026-11-25 — Phase 2 slices 1-5 landed; **phase-2 gate green**. Parser
   engine (flow + block sequences/maps with indentation pops/`indref`/

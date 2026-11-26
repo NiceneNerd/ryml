@@ -5,13 +5,15 @@
 //! `src_extra/c4/yml/extra/event_handler_ints.hpp`.
 
 pub mod engine;
+pub mod estimate;
 pub mod handler;
 pub mod state;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-pub use engine::{ParseError, Parser, ParserOptions, parse_in_place};
+pub use engine::{ParseError, Parser, ParserOptions, parse_in_place, parse_json_in_place};
+pub use estimate::estimate_tree_capacity;
 pub use handler::{EventDump, EventSink, IntsHandler, TreeHandler};
 pub use state::{Flags, LineContents, Location, State, Sub};
 
@@ -20,6 +22,7 @@ pub use state::{Flags, LineContents, Location, State, Sub};
 /// `parse_in_place_ev` call made by the oracle.
 #[cfg(feature = "alloc")]
 pub fn parse_events(src: &[u8]) -> Result<EventDump, ParseError> {
+    check_source_size(src)?;
     let mut buf: Vec<u8> = src.to_vec();
     let sink = IntsHandler::new();
     let sink = parse_in_place(sink, &mut buf, ParserOptions::default())?;
@@ -33,6 +36,22 @@ pub fn parse_events_with(src: &[u8], opts: ParserOptions) -> Result<EventDump, P
     let mut buf: Vec<u8> = src.to_vec();
     let sink = IntsHandler::new();
     let sink = parse_in_place(sink, &mut buf, opts)?;
+    Ok(sink.into_dump(buf))
+}
+
+/// Parse `src` with the JSON engine into the integer-event encoding.
+#[cfg(feature = "alloc")]
+pub fn parse_json_events(src: &[u8]) -> Result<EventDump, ParseError> {
+    parse_json_events_with(src, ParserOptions::default())
+}
+
+/// Parse `src` with the JSON engine and explicit options.
+#[cfg(feature = "alloc")]
+pub fn parse_json_events_with(src: &[u8], opts: ParserOptions) -> Result<EventDump, ParseError> {
+    check_source_size(src)?;
+    let mut buf: Vec<u8> = src.to_vec();
+    let sink = IntsHandler::new();
+    let sink = parse_json_in_place(sink, &mut buf, opts)?;
     Ok(sink.into_dump(buf))
 }
 
@@ -75,8 +94,30 @@ pub fn parse_tree(src: &[u8]) -> Result<crate::Tree, ParseError> {
 pub fn parse_tree_with(src: &[u8], opts: ParserOptions) -> Result<crate::Tree, ParseError> {
     check_source_size(src)?;
     let mut buf: Vec<u8> = src.to_vec();
-    let sink = TreeHandler::new().map_err(|_| tree_alloc_error())?;
+    let mut sink = TreeHandler::new().map_err(|_| tree_alloc_error())?;
+    sink.reserve_from_source(&buf, opts)
+        .map_err(|_| tree_alloc_error())?;
     let sink = parse_in_place(sink, &mut buf, opts)?;
+    let mut tree = sink.into_tree();
+    tree.set_source(buf);
+    Ok(tree)
+}
+
+/// Parse `src` with the JSON engine into an owning tree.
+#[cfg(feature = "alloc")]
+pub fn parse_json_tree(src: &[u8]) -> Result<crate::Tree, ParseError> {
+    parse_json_tree_with(src, ParserOptions::default())
+}
+
+/// Parse `src` with the JSON engine and explicit options into an owning tree.
+#[cfg(feature = "alloc")]
+pub fn parse_json_tree_with(src: &[u8], opts: ParserOptions) -> Result<crate::Tree, ParseError> {
+    check_source_size(src)?;
+    let mut buf: Vec<u8> = src.to_vec();
+    let mut sink = TreeHandler::new().map_err(|_| tree_alloc_error())?;
+    sink.reserve_from_source(&buf, opts)
+        .map_err(|_| tree_alloc_error())?;
+    let sink = parse_json_in_place(sink, &mut buf, opts)?;
     let mut tree = sink.into_tree();
     tree.set_source(buf);
     Ok(tree)

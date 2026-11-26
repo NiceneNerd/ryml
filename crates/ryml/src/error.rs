@@ -9,6 +9,8 @@ pub enum Resource {
     Nodes,
     /// The tree arena.
     Arena,
+    /// The source-location newline table.
+    Locations,
 }
 
 impl fmt::Display for Resource {
@@ -16,6 +18,7 @@ impl fmt::Display for Resource {
         match self {
             Resource::Nodes => f.write_str("nodes"),
             Resource::Arena => f.write_str("arena"),
+            Resource::Locations => f.write_str("locations"),
         }
     }
 }
@@ -45,6 +48,14 @@ impl CapacityError {
     pub(crate) fn arena(required: usize) -> Self {
         CapacityError {
             resource: Resource::Arena,
+            required: Some(required),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn locations(required: usize) -> Self {
+        CapacityError {
+            resource: Resource::Locations,
             required: Some(required),
         }
     }
