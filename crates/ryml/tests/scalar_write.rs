@@ -45,6 +45,7 @@ fn check<T: ToScalar>(ty: &str, bits: &[u8], value: T) {
 }
 
 #[test]
+#[ignore = "Phase 4 scalar-write differential; run through gate phase-4"]
 fn integer_bool_and_char() {
     check("bool", &[0], false);
     check("bool", &[1], true);
@@ -61,6 +62,7 @@ fn integer_bool_and_char() {
 }
 
 #[test]
+#[ignore = "Phase 4 scalar-write differential; run through gate phase-4"]
 fn float_styles_and_specials() {
     for value in [
         0.0,
