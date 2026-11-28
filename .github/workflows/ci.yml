@@ -39,6 +39,8 @@ jobs:
         with:
           submodules: false
       - uses: dtolnay/rust-toolchain@1.85
+        with:
+          components: clippy
       - name: test on MSRV
         run: cargo test -p ryml
       - name: clippy on MSRV
