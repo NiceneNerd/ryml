@@ -1,7 +1,7 @@
 [package]
 name = "ryml"
 version = "0.4.0"
-authors = ["Caleb Smith <c.smith@tuta.io>"]
+authors = ["Caleb Smith <calebdixonsmith@gmail.com>"]
 description = "Native Rust port of rapidyaml (ryml): zero-copy YAML/JSON parser, tree, emitter and reference resolver. no_std capable, forbid(unsafe_code)."
 edition.workspace = true
 rust-version.workspace = true
