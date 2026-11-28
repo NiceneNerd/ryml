@@ -1,11 +1,10 @@
-//! Type and style bit flags, copied verbatim from C++ `node_type.hpp`.
+//! Type and style bit flags for tree nodes.
 //!
-//! The raw `u32` bitset stays private behind this facade: invalid flag
-//! combinations are unrepresentable at the API boundary, while the hot path
-//! remains a plain integer compare. The `_val2key_` shift trick used by the
-//! tree handler relies on `VALMASK_ >> 1 == KEYMASK_`, asserted in tests.
+//! A node type is a bag of bit flags: is it a map? a seq? a key? quoted?
+//! The raw bits stay private, so you can't accidentally build an invalid
+//! combination.
 
-/// A bit mask of node type and style flags (C++ `NodeTypeBits`/`NodeType`).
+/// A bit mask of node type and style flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeType(u32);
 
@@ -135,8 +134,11 @@ impl NodeType {
         self.0
     }
 
+    pub(crate) const fn from_bits(bits: u32) -> NodeType {
+        NodeType(bits)
+    }
+
     /// Convert value properties to key properties (C++ `_val2key_`).
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     pub(crate) const fn val_to_key(self) -> NodeType {
         let mut bits = (self.0 & (Self::VALMASK_.0 | Self::VAL_STYLE.0)) >> 1;
         bits &= !(Self::VALMASK_.0 | Self::VAL_STYLE.0);
@@ -426,6 +428,14 @@ impl core::ops::BitAnd for NodeType {
     #[inline(always)]
     fn bitand(self, rhs: NodeType) -> NodeType {
         NodeType(self.0 & rhs.0)
+    }
+}
+
+impl core::ops::Not for NodeType {
+    type Output = NodeType;
+    #[inline(always)]
+    fn not(self) -> NodeType {
+        NodeType(!self.0)
     }
 }
 

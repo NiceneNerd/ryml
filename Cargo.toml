@@ -1,6 +1,7 @@
 # Workspace root for the native Rust port of rapidyaml (ryml).
 #
 # Members:
+#   bm/ffi          — benchmark-only C ABI for the upstream Google Benchmarks
 #   crates/ryml     — the published core crate (parser, tree, emitter, resolver)
 #   tools/gate      — the per-phase gate command (`cargo run -p gate -- phase-N`)
 #   tools/microbench — Phase 1 hand-rolled microbenchmarks (dev-only)
@@ -12,6 +13,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "bm/ffi",
     "crates/ryml",
     "tools/gate",
     "tools/microbench",
@@ -21,6 +23,10 @@ members = [
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
 
 # NOTE (release policy, D19): `repository`/`homepage` are intentionally left
 # unset because this repository has no remote yet. The maintainer adds the

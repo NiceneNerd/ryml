@@ -1,4 +1,4 @@
-//! The flat, index-linked node, mirroring C++ `NodeData`.
+//! The flat, index-linked node.
 
 use crate::id::NodeId;
 use crate::node_type::NodeType;
@@ -7,8 +7,7 @@ use crate::scalar::Scalar;
 /// A tree node: type/style bits, key and val scalars, and five index links.
 ///
 /// Node identity is an index ([`NodeId`]), never a pointer, so identity
-/// survives node-array growth. The layout is 96 bytes, matching the plan's
-/// §6.1 estimate (the packed 72-byte variant is Phase 7 work).
+/// survives node-array growth.
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
     ty: NodeType,
@@ -52,17 +51,14 @@ impl Node {
         &self.val
     }
 
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     pub(crate) fn ty_mut(&mut self) -> &mut NodeType {
         &mut self.ty
     }
 
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     pub(crate) fn key_mut(&mut self) -> &mut Scalar {
         &mut self.key
     }
 
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     pub(crate) fn val_mut(&mut self) -> &mut Scalar {
         &mut self.val
     }
@@ -92,8 +88,6 @@ impl Node {
         self.prev_sibling.into_option()
     }
 
-    /// C++ `NodeData` field access for the tree algorithms: raw links carry
-    /// the `NONE` sentinel because the free list reuses the sibling fields.
     pub(crate) fn raw_parent(&self) -> NodeId {
         self.parent
     }
@@ -126,8 +120,6 @@ impl Node {
         self.prev_sibling = id;
     }
 
-    /// C++ `Tree::_clear(id)`: reset type and scalars and the parent/child
-    /// links, but preserve the sibling links, which carry the free list.
     pub(crate) fn clear(&mut self) {
         self.ty = NodeType::NOTYPE;
         self.key.clear();
@@ -166,7 +158,6 @@ mod tests {
         n.set_first_child(NodeId::new(5));
         n.set_last_child(NodeId::new(6));
         n.clear();
-        // The free list lives in the sibling links (C++ `_clear`).
         assert_eq!(n.raw_next_sibling(), NodeId::new(3));
         assert_eq!(n.raw_prev_sibling(), NodeId::new(4));
         assert_eq!(n.raw_parent(), NodeId::NONE);
@@ -176,8 +167,6 @@ mod tests {
 
     #[test]
     fn layout_baseline() {
-        // 4 (type) + 2 x 36 (two Scalars of three 12-byte Option<Span>) +
-        // 5 x 4 (links). The 72-byte packed variant is Phase 7 work.
         assert_eq!(core::mem::size_of::<Node>(), 96);
     }
 }

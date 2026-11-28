@@ -9,8 +9,9 @@ built from the pinned submodule `ext/rapidyaml` (commit `9eb7ceb2...`, the
 - emit YAML/JSON from a tree,
 - resolve references with given options.
 
-Phase 0 provides the `emit` smoke subcommand (parse + re-emit), which proves
-the submodule builds and runs. The comparison subcommands land in Phase 2.
+Additional modes cover filters, tree mutation/merge, typed scalar conversion,
+fixed-capacity required sizes and paired parse/emission benchmarks. The `emit`
+smoke subcommand (parse + re-emit) is a quick build check.
 
 This directory is **not** a cargo workspace member and is never published. No
 Rust crate depends on it or on the submodule: `crates/ryml` must build with the

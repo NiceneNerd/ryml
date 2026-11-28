@@ -9,8 +9,20 @@ pub enum Resource {
     Nodes,
     /// The tree arena.
     Arena,
+    /// The tree-owned source buffer.
+    Source,
     /// The source-location newline table.
     Locations,
+    /// The parser's nesting-state stack.
+    ParserStack,
+    /// The parser's resolved-tag cache.
+    TagCache,
+    /// A flat integer-event array.
+    Events,
+    /// Caller-provided resolver or duplication scratch.
+    Scratch,
+    /// An emission destination.
+    Output,
 }
 
 impl fmt::Display for Resource {
@@ -18,7 +30,13 @@ impl fmt::Display for Resource {
         match self {
             Resource::Nodes => f.write_str("nodes"),
             Resource::Arena => f.write_str("arena"),
+            Resource::Source => f.write_str("source buffer"),
             Resource::Locations => f.write_str("locations"),
+            Resource::ParserStack => f.write_str("parser stack"),
+            Resource::TagCache => f.write_str("tag cache"),
+            Resource::Events => f.write_str("events"),
+            Resource::Scratch => f.write_str("scratch"),
+            Resource::Output => f.write_str("output"),
         }
     }
 }
@@ -38,6 +56,11 @@ pub struct CapacityError {
 }
 
 impl CapacityError {
+    pub(crate) fn for_resource(mut self, resource: Resource) -> Self {
+        self.resource = resource;
+        self
+    }
+
     pub(crate) fn nodes(required: usize) -> Self {
         CapacityError {
             resource: Resource::Nodes,
@@ -52,7 +75,6 @@ impl CapacityError {
         }
     }
 
-    #[cfg(feature = "alloc")]
     pub(crate) fn locations(required: usize) -> Self {
         CapacityError {
             resource: Resource::Locations,

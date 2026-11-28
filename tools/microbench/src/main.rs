@@ -1,6 +1,6 @@
-//! Phase 1 microbenchmarks (plan §10, slice 7): a minimal hand-rolled
-//! `Instant` + `black_box` harness with zero dependencies. Criterion-grade
-//! recorded measurement against the C++ baselines is Phase 7 work.
+//! Hand-rolled `Instant` + `black_box` microbenchmarks with zero dependencies.
+//! The checkpoint commands also run paired, digest-checked C++/Rust parser and
+//! tree/emission benchmarks; see `benches/README.md`.
 //!
 //! Measures: span construction/resolution, filter throughput on
 //! representative subjects of each style, a SWAR `first_of` scan estimator
@@ -14,8 +14,12 @@
 
 #![forbid(unsafe_code)]
 
+use ryml::emit::{EmitOptions, emit_yaml};
 use ryml::filter::{self, Chomp};
-use ryml::parse::{IntsHandler, ParserOptions, parse_in_place};
+use ryml::parse::{
+    FixedParserScratch, IntsHandler, ParserOptions, State, TagCacheEntry, TreeHandler,
+    parse_fixed_tree, parse_in_place, parse_tree_with,
+};
 use ryml::{FixedTree, Node, NodeId, Span, Tree};
 use std::hint::black_box;
 use std::path::Path;
@@ -243,16 +247,30 @@ fn build_fixed_into(tree: &mut FixedTree<'_>, total: usize) {
 }
 
 trait TreeView {
+    fn size(&self) -> u32;
+    fn root(&self) -> NodeId;
     fn node(&self, id: NodeId) -> &Node;
 }
 
 impl TreeView for Tree {
+    fn size(&self) -> u32 {
+        Tree::size(self)
+    }
+    fn root(&self) -> NodeId {
+        Tree::root(self)
+    }
     fn node(&self, id: NodeId) -> &Node {
         Tree::node(self, id)
     }
 }
 
 impl TreeView for FixedTree<'_> {
+    fn size(&self) -> u32 {
+        FixedTree::size(self)
+    }
+    fn root(&self) -> NodeId {
+        FixedTree::root(self)
+    }
     fn node(&self, id: NodeId) -> &Node {
         FixedTree::node(self, id)
     }
@@ -692,6 +710,476 @@ fn parser_checkpoint(oracle: &Path) -> Result<(), String> {
     }
 }
 
+fn tree_digest<T: TreeView>(tree: &T, root: NodeId, source: &[u8]) -> u64 {
+    let mut h = 14_695_981_039_346_656_037;
+    let mut stack = vec![root];
+    let mut nodes = 0u64;
+    while let Some(id) = stack.pop() {
+        let node = tree.node(id);
+        nodes += 1;
+        h = digest_u32(h, id.get());
+        h = digest_u32(h, node.ty().bits());
+        for link in [node.parent(), node.first_child(), node.last_child()] {
+            h = digest_u32(h, link.map_or(u32::MAX, NodeId::get));
+        }
+        for span in [node.key().get(), node.val().get()] {
+            match span {
+                Some(span) => {
+                    h = digest_u32(h, span.start());
+                    h = digest_u32(h, span.len());
+                }
+                None => h = digest_u32(h, u32::MAX),
+            }
+        }
+        let mut child = node.first_child();
+        let mut children = Vec::new();
+        while let Some(id) = child {
+            children.push(id);
+            child = tree.node(id).next_sibling();
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    h = digest_u64(h, nodes);
+    h = digest_u64(h, source.len() as u64);
+    digest_update(h, source)
+}
+
+fn backend_sample(file: &str, inner: usize) -> Result<(u128, u128, u64), String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    let probe = parse_tree_with(&source, ParserOptions::default())
+        .map_err(|e| format!("backend probe parse failed: {e:?}"))?;
+    let node_cap = probe.node_capacity().max(probe.size() as usize + 16);
+    let arena_cap = probe.arena().len();
+    let shipping = tree_digest(&probe, probe.root(), probe.source().unwrap_or(&[]));
+    drop(probe);
+
+    let mut t1_times = Vec::with_capacity(inner);
+    let mut t1_digest = 0;
+    for _ in 0..inner {
+        let begin = Instant::now();
+        let tree = parse_tree_with(black_box(&source), ParserOptions::default())
+            .map_err(|e| format!("T1 parse failed: {e:?}"))?;
+        t1_times.push(begin.elapsed().as_nanos());
+        t1_digest = tree_digest(&tree, tree.root(), tree.source().unwrap_or(&[]));
+    }
+
+    let mut nodes = vec![Node::default(); node_cap];
+    let mut arena = vec![0; arena_cap];
+    let mut states = vec![State::default(); source.len() + 2];
+    let mut tags = vec![TagCacheEntry::default(); source.len() + 2];
+    let mut source_buf = source.clone();
+    let mut t3_times = Vec::with_capacity(inner);
+    let mut t3_digest = 0;
+    for _ in 0..inner {
+        source_buf.copy_from_slice(&source);
+        let mut scratch = FixedParserScratch::new(&mut states, &mut tags);
+        let begin = Instant::now();
+        let tree =
+            FixedTree::new(&mut nodes, &mut arena).map_err(|e| format!("T3 tree failed: {e:?}"))?;
+        let tree = parse_fixed_tree(tree, black_box(&mut source_buf), &mut scratch)
+            .map_err(|e| format!("T3 parse failed: {e:?}"))?;
+        t3_times.push(begin.elapsed().as_nanos());
+        t3_digest = tree_digest(&tree, tree.root(), &source_buf);
+    }
+    if t1_digest != t3_digest || t1_digest != shipping {
+        return Err(format!(
+            "backend digest mismatch: T1={t1_digest:016x} T3={t3_digest:016x}"
+        ));
+    }
+    t1_times.sort_unstable();
+    t3_times.sort_unstable();
+    Ok((
+        t1_times[t1_times.len() / 2],
+        t3_times[t3_times.len() / 2],
+        t1_digest,
+    ))
+}
+
+fn bench_oracle_tree(
+    oracle: &Path,
+    variant: &str,
+    file: &str,
+    inner: usize,
+) -> Result<CheckpointMeasurement, String> {
+    let output = Command::new(oracle)
+        .arg("bench-tree")
+        .arg(variant)
+        .arg(file)
+        .arg(inner.to_string())
+        .output()
+        .map_err(|e| format!("could not execute {}: {e}", oracle.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} bench-tree {variant} failed ({}): {}",
+            oracle.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_bench_output("oracle-cpp", &output.stdout, inner)
+}
+
+fn bench_rust_tree(
+    variant: &str,
+    file: &str,
+    inner: usize,
+) -> Result<CheckpointMeasurement, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not resolve the microbench executable: {e}"))?;
+    let output = Command::new(&exe)
+        .arg("tree-bench")
+        .arg(variant)
+        .arg(file)
+        .arg(inner.to_string())
+        .output()
+        .map_err(|e| format!("could not execute {}: {e}", exe.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} tree-bench {variant} failed ({}): {}",
+            exe.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_bench_output("microbench", &output.stdout, inner)
+}
+
+/// One paired case and variant: fresh child processes on both sides, alternate
+/// launch order, verify every digest, and report the min/median paired
+/// Rust/C++ time ratio. Microbenchmark noise only adds time, so the minimum
+/// observed time per side is the robust estimator against a shared machine.
+fn bench_tree_case(
+    oracle: &Path,
+    variant: &str,
+    file: &str,
+) -> Result<CheckpointCaseReport, String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    if source.is_empty() {
+        return Err(format!("empty checkpoint corpus: {file}"));
+    }
+    let inner = CHECKPOINT_TARGET_BYTES.div_ceil(source.len()).max(1);
+    let samples = iters().max(21);
+    let rust_warm = bench_rust_tree(variant, file, inner)?;
+    let cpp_warm = bench_oracle_tree(oracle, variant, file, inner)?;
+    if rust_warm.digest != cpp_warm.digest {
+        return Err(format!(
+            "tree digest mismatch: Rust {:016x}, C++ {:016x}",
+            rust_warm.digest, cpp_warm.digest
+        ));
+    }
+    let mut rust_times = Vec::with_capacity(samples);
+    let mut cpp_times = Vec::with_capacity(samples);
+    for sample in 0..samples {
+        let (rust, cpp) = if sample % 2 == 0 {
+            (
+                bench_rust_tree(variant, file, inner)?,
+                bench_oracle_tree(oracle, variant, file, inner)?,
+            )
+        } else {
+            (
+                bench_oracle_tree(oracle, variant, file, inner)?,
+                bench_rust_tree(variant, file, inner)?,
+            )
+        };
+        if rust.digest != cpp.digest {
+            return Err(format!(
+                "tree digest mismatch in pair {sample}: Rust {:016x}, C++ {:016x}",
+                rust.digest, cpp.digest
+            ));
+        }
+        rust_times.push(rust.median_ns as f64);
+        cpp_times.push(cpp.median_ns as f64);
+    }
+    let rust_min = rust_times.iter().copied().fold(f64::INFINITY, f64::min);
+    let cpp_min = cpp_times.iter().copied().fold(f64::INFINITY, f64::min);
+    Ok(CheckpointCaseReport {
+        digest: rust_warm.digest,
+        inner,
+        samples,
+        rust_ns: rust_min,
+        cpp_ns: cpp_min,
+        ratio: rust_min / cpp_min,
+    })
+}
+
+fn tree_checkpoint(oracle: &Path) -> Result<(), String> {
+    let cases = [
+        (
+            "plain-block",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/scalar_plain_multiline.yml"
+            ),
+        ),
+        (
+            "json-shaped",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/compile_commands.json"
+            ),
+        ),
+    ];
+    let variants = [
+        "parse-fresh",
+        "parse-reserve",
+        "parse-reuse",
+        "emit-size",
+        "emit-buffer",
+        "emit-fixed",
+    ];
+    println!(
+        "tree-checkpoint: samples={} target={} MiB/oracle-invocation",
+        iters().max(9),
+        CHECKPOINT_TARGET_BYTES / (1024 * 1024)
+    );
+    let mut failures = 0usize;
+    let mut geomeans = Vec::new();
+    for variant in variants {
+        let mut reports = Vec::new();
+        for (name, file) in cases {
+            match bench_tree_case(oracle, variant, file) {
+                Ok(report) => {
+                    let passed = report.ratio <= CHECKPOINT_CASE_LIMIT;
+                    println!(
+                        "{variant}/{name}: digest={:016x} inner={} samples={} C++ {:.1} Rust {:.1} ratio {:.4} (limit {:.4}): {}",
+                        report.digest,
+                        report.inner,
+                        report.samples,
+                        report.cpp_ns,
+                        report.rust_ns,
+                        report.ratio,
+                        CHECKPOINT_CASE_LIMIT,
+                        if passed { "PASS" } else { "FAIL" }
+                    );
+                    if !passed {
+                        failures += 1;
+                    }
+                    reports.push(report);
+                }
+                Err(e) => {
+                    println!("{variant}/{name}: ERROR: {e}");
+                    failures += 1;
+                }
+            }
+        }
+        if reports.len() == cases.len() {
+            let geomean = reports
+                .iter()
+                .map(|report| report.ratio)
+                .product::<f64>()
+                .powf(1.0 / reports.len() as f64);
+            let passed = geomean <= CHECKPOINT_GEOMEAN_LIMIT;
+            println!(
+                "{variant}: two-case geomean ratio {geomean:.4} (limit {CHECKPOINT_GEOMEAN_LIMIT:.4}): {}",
+                if passed { "PASS" } else { "FAIL" }
+            );
+            if !passed {
+                failures += 1;
+            }
+            geomeans.push(geomean);
+        }
+    }
+    if !geomeans.is_empty() {
+        let overall = geomeans
+            .iter()
+            .product::<f64>()
+            .powf(1.0 / geomeans.len() as f64);
+        println!(
+            "all tree variants geomean ratio {overall:.4} (limit {CHECKPOINT_GEOMEAN_LIMIT:.4}): {}",
+            if overall <= CHECKPOINT_GEOMEAN_LIMIT {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        if overall > CHECKPOINT_GEOMEAN_LIMIT {
+            failures += 1;
+        }
+    }
+    if failures == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "tree checkpoint failed ({failures} gate/case failures)"
+        ))
+    }
+}
+
+fn backend_checkpoint() -> Result<(), String> {
+    let cases = [
+        (
+            "plain-block",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/scalar_plain_multiline.yml"
+            ),
+        ),
+        (
+            "json-shaped",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../benches/corpus/compile_commands.json"
+            ),
+        ),
+    ];
+    let mut ratios = Vec::new();
+    for (name, file) in cases {
+        let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+        let inner = CHECKPOINT_TARGET_BYTES.div_ceil(source.len()).max(1);
+        let mut samples = Vec::new();
+        let mut digest = 0;
+        for _ in 0..iters().max(9) {
+            let (t1, t3, current) = backend_sample(file, inner)?;
+            digest = current;
+            samples.push((t1, t3));
+        }
+        samples.sort_by_key(|sample| sample.0 + sample.1);
+        let (t1, t3) = samples[samples.len() / 2];
+        let ratio = t3 as f64 / t1 as f64;
+        println!(
+            "{name}: digest={digest:016x} T1 {t1} ns/parse T3 {t3} ns/parse ratio {ratio:.4} (limit {CHECKPOINT_CASE_LIMIT:.2})"
+        );
+        ratios.push(ratio);
+    }
+    let geomean = ratios
+        .iter()
+        .product::<f64>()
+        .powf(1.0 / ratios.len() as f64);
+    println!("T3/T1 backend geomean ratio {geomean:.4} (limit {CHECKPOINT_GEOMEAN_LIMIT:.4})");
+    if ratios.iter().any(|&ratio| ratio > CHECKPOINT_CASE_LIMIT)
+        || geomean > CHECKPOINT_GEOMEAN_LIMIT
+    {
+        return Err("T3/T1 backend checkpoint exceeded its parity limit".to_string());
+    }
+    Ok(())
+}
+
+fn bench_tree_digest<T: TreeView>(tree: &T, source: &[u8], arena: &[u8], emitted: &[u8]) -> u64 {
+    let mut h = 14_695_981_039_346_656_037;
+    h = digest_u64(h, tree.size() as u64);
+    let mut stack = vec![tree.root()];
+    while let Some(id) = stack.pop() {
+        let node = tree.node(id);
+        h = digest_u32(h, id.get());
+        h = digest_u32(h, node.ty().bits());
+        for link in [node.parent(), node.first_child(), node.last_child()] {
+            h = digest_u32(h, link.map_or(u32::MAX, NodeId::get));
+        }
+        for span in [node.key().get(), node.val().get()] {
+            match span {
+                Some(span) => {
+                    h = digest_u32(h, 1);
+                    h = digest_u32(h, span.start());
+                    h = digest_u32(h, span.len());
+                }
+                None => h = digest_u32(h, 0),
+            }
+        }
+        let mut child = node.first_child();
+        let mut children = Vec::new();
+        while let Some(id) = child {
+            children.push(id);
+            child = tree.node(id).next_sibling();
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    h = digest_u64(h, source.len() as u64);
+    h = digest_update(h, source);
+    h = digest_u64(h, arena.len() as u64);
+    h = digest_update(h, arena);
+    h = digest_u64(h, emitted.len() as u64);
+    digest_update(h, emitted)
+}
+
+fn tree_bench(variant: &str, file: &str, inner: usize) -> Result<CheckpointMeasurement, String> {
+    let source = std::fs::read(file).map_err(|e| format!("could not read {file}: {e}"))?;
+    if inner == 0 {
+        return Err("inner must be positive".to_string());
+    }
+    let mut total_ns = 0u128;
+    let mut per_parse_ns = Vec::with_capacity(inner);
+    let mut digest = 0u64;
+    match variant {
+        "parse-fresh" | "parse-reserve" => {
+            let opts = ParserOptions::default().estimate_capacity(variant == "parse-reserve");
+            for _ in 0..inner {
+                let begin = Instant::now();
+                let tree = parse_tree_with(black_box(&source), opts)
+                    .map_err(|e| format!("tree parse failed: {e:?}"))?;
+                let elapsed = begin.elapsed().as_nanos();
+                total_ns = total_ns.saturating_add(elapsed);
+                per_parse_ns.push(elapsed);
+                digest = bench_tree_digest(&tree, tree.source().unwrap_or(&[]), tree.arena(), &[]);
+            }
+        }
+        "parse-reuse" => {
+            let mut tree = Tree::new().map_err(|e| format!("tree allocation failed: {e:?}"))?;
+            let mut buf = source.clone();
+            for _ in 0..inner {
+                // C++ clears the reusable tree and copies the pristine source
+                // outside the timed region; only the parse itself is measured.
+                let mut sink = TreeHandler::from_tree(tree)
+                    .map_err(|e| format!("tree reuse reset failed: {e:?}"))?;
+                buf.clear();
+                buf.extend_from_slice(&source);
+                sink.reserve_from_source(&buf, ParserOptions::default())
+                    .map_err(|e| format!("tree reuse reserve failed: {e:?}"))?;
+                let begin = Instant::now();
+                let sink = parse_in_place(sink, black_box(&mut buf), ParserOptions::default())
+                    .map_err(|e| format!("tree reuse parse failed: {e:?}"))?;
+                let elapsed = begin.elapsed().as_nanos();
+                tree = sink.into_tree();
+                tree.set_source(buf.clone());
+                total_ns = total_ns.saturating_add(elapsed);
+                per_parse_ns.push(elapsed);
+                digest = bench_tree_digest(&tree, &buf, tree.arena(), &[]);
+            }
+        }
+        "emit-size" | "emit-buffer" | "emit-fixed" => {
+            let tree = parse_tree_with(&source, ParserOptions::default())
+                .map_err(|e| format!("tree parse failed: {e:?}"))?;
+            let opts = EmitOptions::default();
+            let mut out = Vec::new();
+            if variant != "emit-size" {
+                let mut empty = [];
+                let size = emit_yaml(&tree, tree.root(), opts, &mut empty)
+                    .map_err(|e| format!("emit sizing failed: {e:?}"))?
+                    .required;
+                out.resize(size, 0);
+            }
+            for _ in 0..inner {
+                let begin = Instant::now();
+                let mut emitted: &[u8] = &[];
+                if variant == "emit-size" {
+                    let mut empty = [0u8; 0];
+                    emit_yaml(black_box(&tree), tree.root(), opts, &mut empty)
+                        .map_err(|e| format!("emit failed: {e:?}"))?;
+                } else {
+                    let result =
+                        emit_yaml(black_box(&tree), tree.root(), opts, black_box(&mut out))
+                            .map_err(|e| format!("emit failed: {e:?}"))?;
+                    if !result.is_complete() {
+                        return Err("emission did not fit its sized buffer".to_string());
+                    }
+                    emitted = result.bytes;
+                }
+                let elapsed = begin.elapsed().as_nanos();
+                total_ns = total_ns.saturating_add(elapsed);
+                per_parse_ns.push(elapsed);
+                digest =
+                    bench_tree_digest(&tree, tree.source().unwrap_or(&[]), tree.arena(), emitted);
+            }
+        }
+        other => return Err(format!("unknown tree benchmark variant: {other}")),
+    }
+    per_parse_ns.sort_unstable();
+    Ok(CheckpointMeasurement {
+        digest,
+        total_ns,
+        median_ns: per_parse_ns[per_parse_ns.len() / 2],
+    })
+}
+
 /// Parse `file` repeatedly, timing only the parse. Used for profiling the
 /// Rust side of the §9.3 checkpoint in isolation.
 fn parser_loop(file: &str, iters: usize) -> Result<(), String> {
@@ -719,6 +1207,42 @@ fn parser_loop(file: &str, iters: usize) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 5 && args[1] == "tree-bench" {
+        let inner = match args[4].parse::<usize>() {
+            Ok(inner) if inner > 0 => inner,
+            _ => {
+                eprintln!("tree-bench: inner must be a positive decimal integer");
+                std::process::exit(2);
+            }
+        };
+        match tree_bench(&args[2], &args[3], inner) {
+            Ok(measurement) => {
+                println!(
+                    "ok {:016x} {} {} {}",
+                    measurement.digest, measurement.median_ns, inner, measurement.total_ns
+                );
+            }
+            Err(e) => {
+                eprintln!("microbench: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.len() == 3 && args[1] == "tree-checkpoint" {
+        if let Err(e) = tree_checkpoint(Path::new(&args[2])) {
+            eprintln!("microbench: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 2 && args[1] == "backend-checkpoint" {
+        if let Err(e) = backend_checkpoint() {
+            eprintln!("microbench: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() == 3 && args[1] == "parser-checkpoint" {
         if let Err(e) = parser_checkpoint(Path::new(&args[2])) {
             eprintln!("microbench: {e}");
@@ -761,7 +1285,7 @@ fn main() {
     }
     if args.len() != 1 {
         eprintln!(
-            "usage: microbench [parser-checkpoint <oracle-cpp>] [parser-loop <file> [iters]] [parser-bench <file> <inner>]"
+            "usage: microbench [backend-checkpoint] [parser-checkpoint <oracle-cpp>] [tree-checkpoint <oracle-cpp>] [parser-loop <file> [iters]] [parser-bench <file> <inner>] [tree-bench <variant> <file> <inner>]"
         );
         std::process::exit(2);
     }

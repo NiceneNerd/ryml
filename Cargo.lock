@@ -16,3 +16,10 @@ dependencies = [
 [[package]]
 name = "ryml"
 version = "0.4.0"
+
+[[package]]
+name = "rymlrs-bm"
+version = "0.0.0"
+dependencies = [
+ "ryml",
+]

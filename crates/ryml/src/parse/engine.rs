@@ -1,28 +1,14 @@
-//! The parse engine: a line-by-line port of
-//! `ext/rapidyaml/src/c4/yml/parse_engine.def.hpp` over a generic
-//! [`EventSink`].
+//! The parse engine: line-by-line scanning of YAML and JSON source.
 //!
-//! Release-mode parity: C++ `RYML_ASSERT_*`/`_c4assert` invariants are
-//! compiled out in the oracle build, so they are documented as comments.
-//! `_c4err` sites become [`ParseError`] values carrying `m_curr->pos`.
-//!
-//! Ported slices (Phase 2): stream/doc/single-doc handling, flow seq/map,
-//! plain scalars (flow and block scans), single/double-quoted scalars, the
-//! scalar filters, anchors/aliases/tags annotations, and directives. Block
-//! containers, block scalars, `RSEQIMAP` retrofits and JSON paths are
-//! marked and land in later slices.
-//!
-//! Several helpers mirror C++ branches one-for-one so that the port remains
-//! auditable against the source. The corresponding style lints are disabled
-//! only because collapsing those branches obscures that correspondence.
+//! Drives an [`EventSink`] to produce integer events or a tree. Covers stream and document handling, flow and block
+//! containers, every scalar style and filter, anchors, aliases, tags,
+//! directives and the dedicated JSON engine.
 #![allow(
-    dead_code,
     clippy::collapsible_if,
     clippy::collapsible_match,
     clippy::if_same_then_else
 )]
 
-use crate::evt::Evt;
 use crate::filter::{self, Chomp, FilterError};
 use crate::parse::handler::EventSink;
 use crate::parse::state::{Flags, LineContents, Location, NPOS, State, Sub};
@@ -33,9 +19,11 @@ use crate::{CapacityError, NodeType, Origin, Span};
 pub struct ParseError {
     /// Where the error was detected in the YAML source.
     pub pos: Location,
-    /// Short description (mostly for humans; the differential compares
-    /// positions only).
+    /// Short description.
     pub msg: &'static str,
+    /// The exhausted fixed or fallible growable resource, when this is a
+    /// capacity failure rather than a syntax error.
+    pub capacity: Option<CapacityError>,
 }
 
 impl core::fmt::Display for ParseError {
@@ -45,6 +33,14 @@ impl core::fmt::Display for ParseError {
             "{} at line {} col {} (offset {})",
             self.msg, self.pos.line, self.pos.col, self.pos.offset
         )
+    }
+}
+
+impl core::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.capacity
+            .as_ref()
+            .map(|err| err as &(dyn core::error::Error + 'static))
     }
 }
 
@@ -67,8 +63,7 @@ impl ParserOptions {
     const ESTIMATE_CAPACITY: u32 = 1 << 5;
     const DEFAULTS: u32 = Self::SCALAR_FILTERING | Self::DETECT_FLOW_ML | Self::ESTIMATE_CAPACITY;
 
-    /// Defaults matching C++: scalar filtering, flow-multiline detection
-    /// and capacity estimation enabled.
+    /// Default parser options.
     pub const fn new() -> Self {
         ParserOptions {
             bits: Self::DEFAULTS,
@@ -91,14 +86,10 @@ impl ParserOptions {
         self.set_flag(enabled, Self::DETECT_FLOW_ML)
     }
     /// Enable or disable resolution of custom tags.
-    ///
-    /// Stored for parity; tag resolution lands in Phase 2 slice 6.
     pub const fn resolve_tags(self, enabled: bool) -> Self {
         self.set_flag(enabled, Self::RESOLVE_TAGS)
     }
     /// Enable or disable resolution of all tags.
-    ///
-    /// Stored for parity; tag resolution lands in Phase 2 slice 6.
     pub const fn resolve_tags_all(self, enabled: bool) -> Self {
         self.set_flag(enabled, Self::RESOLVE_TAGS_ALL)
     }
@@ -107,15 +98,10 @@ impl ParserOptions {
         self.set_flag(enabled, Self::SCALAR_FILTERING)
     }
     /// Enable or disable source-location tracking.
-    ///
-    /// Stored for parity; tree location tracking lands in Phase 2 slice 8.
     pub const fn locations(self, enabled: bool) -> Self {
         self.set_flag(enabled, Self::LOCATIONS)
     }
     /// Enable or disable parse-time capacity estimation.
-    ///
-    /// Stored for parity; estimation lands with the tree handler in a later
-    /// Phase 2 slice.
     pub const fn estimate_capacity(self, enabled: bool) -> Self {
         self.set_flag(enabled, Self::ESTIMATE_CAPACITY)
     }
@@ -181,7 +167,7 @@ impl Default for ParserOptions {
 
 /// A scanned scalar: source view plus whether filtering is needed.
 #[derive(Clone, Copy, Debug)]
-pub struct ScannedScalar {
+pub(crate) struct ScannedScalar {
     /// The scalar bytes in the source.
     pub scalar: Sub,
     /// Whether the scalar needs filtering (multiline, escapes, ...).
@@ -191,7 +177,7 @@ pub struct ScannedScalar {
 /// A scanned block scalar: the raw block (full lines, line breaks included),
 /// the content indentation and the chomping indicator (C++ `ScannedBlock`).
 #[derive(Clone, Copy, Debug)]
-pub struct ScannedBlock {
+pub(crate) struct ScannedBlock {
     /// The raw block: full lines, including line breaks.
     pub scalar: Sub,
     /// The indentation of the block content.
@@ -317,45 +303,51 @@ impl<'a, H: EventSink> Parser<'a, H> {
     pub fn parse(&mut self) -> Result<(), ParseError> {
         self.handler.start_parse();
         self.handler.begin_stream();
-        self.reset()?;
-        while !self.finished_file() {
-            self.scan_line();
-            while !self.finished_line() {
-                // C++ asserts the line remainder is non-empty.
-                if self.has_any(Flags::RFLOW) {
-                    if self.has_none(Flags::RSEQIMAP) {
+        let result = (|| {
+            self.reset()?;
+            while !self.finished_file() {
+                self.scan_line();
+                while !self.finished_line() {
+                    // C++ asserts the line remainder is non-empty.
+                    if self.has_any(Flags::RFLOW) {
+                        if self.has_none(Flags::RSEQIMAP) {
+                            if self.has_any(Flags::RSEQ) {
+                                self.handle_seq_flow()?;
+                            } else {
+                                // C++ asserts RMAP
+                                self.handle_map_flow()?;
+                            }
+                        } else {
+                            self.handle_seq_imap()?;
+                        }
+                    } else if self.has_any(Flags::RBLCK) {
                         if self.has_any(Flags::RSEQ) {
-                            self.handle_seq_flow()?;
+                            self.handle_seq_block()?;
                         } else {
                             // C++ asserts RMAP
-                            self.handle_map_flow()?;
+                            self.handle_map_block()?;
                         }
+                    } else if self.has_any(Flags::RUNK) {
+                        self.handle_unk()?;
+                    } else if self.has_any(Flags::USTY) {
+                        self.handle_usty()?;
                     } else {
-                        self.handle_seq_imap()?;
+                        return Err(self.err("internal error"));
                     }
-                } else if self.has_any(Flags::RBLCK) {
-                    if self.has_any(Flags::RSEQ) {
-                        self.handle_seq_block()?;
-                    } else {
-                        // C++ asserts RMAP
-                        self.handle_map_block()?;
-                    }
-                } else if self.has_any(Flags::RUNK) {
-                    self.handle_unk()?;
-                } else if self.has_any(Flags::USTY) {
-                    self.handle_usty()?;
-                } else {
-                    return Err(self.err("internal error"));
                 }
+                if self.finished_file() {
+                    break; // it may have finished because of multiline blocks
+                }
+                self.line_ended();
             }
-            if self.finished_file() {
-                break; // it may have finished because of multiline blocks
-            }
-            self.line_ended();
+            self.end_stream()
+        })();
+        if result.is_ok() {
+            self.handler.finish_parse();
+        } else {
+            self.handler.cancel_parse();
         }
-        self.end_stream()?;
-        self.handler.finish_parse();
-        Ok(())
+        result
     }
 
     /// `parse_json_in_place_ev`: parse the whole source with the dedicated
@@ -364,28 +356,34 @@ impl<'a, H: EventSink> Parser<'a, H> {
     pub fn parse_json(&mut self) -> Result<(), ParseError> {
         self.handler.start_parse();
         self.handler.begin_stream();
-        self.reset()?;
-        while !self.finished_file() {
-            self.scan_line();
-            while !self.finished_line() {
-                if self.has_any(Flags::RSEQ) {
-                    self.handle_seq_json()?;
-                } else if self.has_any(Flags::RMAP) {
-                    self.handle_map_json()?;
-                } else if self.has_any(Flags::RUNK) {
-                    self.handle_unk_json()?;
-                } else {
-                    return Err(self.err("internal error"));
+        let result = (|| {
+            self.reset()?;
+            while !self.finished_file() {
+                self.scan_line();
+                while !self.finished_line() {
+                    if self.has_any(Flags::RSEQ) {
+                        self.handle_seq_json()?;
+                    } else if self.has_any(Flags::RMAP) {
+                        self.handle_map_json()?;
+                    } else if self.has_any(Flags::RUNK) {
+                        self.handle_unk_json()?;
+                    } else {
+                        return Err(self.err("internal error"));
+                    }
                 }
+                if self.finished_file() {
+                    break;
+                }
+                self.line_ended();
             }
-            if self.finished_file() {
-                break;
-            }
-            self.line_ended();
+            self.end_stream()
+        })();
+        if result.is_ok() {
+            self.handler.finish_parse();
+        } else {
+            self.handler.cancel_parse();
         }
-        self.end_stream()?;
-        self.handler.finish_parse();
-        Ok(())
+        result
     }
 
     // -----------------------------------------------------------------------
@@ -397,11 +395,8 @@ impl<'a, H: EventSink> Parser<'a, H> {
         ParseError {
             pos: self.cur().pos,
             msg,
+            capacity: None,
         }
-    }
-
-    fn not_yet(&self, what: &'static str) -> ParseError {
-        self.err(what)
     }
 
     #[inline(always)]
@@ -424,26 +419,8 @@ impl<'a, H: EventSink> Parser<'a, H> {
     }
 
     #[inline(always)]
-    fn parent(&mut self) -> &mut State {
-        let s = self.handler.stack_mut();
-        let n = s.len();
-        &mut s[n - 2]
-    }
-
-    #[inline(always)]
-    fn buf(&self) -> &[u8] {
-        self.src
-    }
-
-    #[inline(always)]
     fn buf_rem(&self) -> Sub {
         let off = self.cur().pos.offset;
-        Sub::new(off, self.src.len() - off)
-    }
-
-    #[inline(always)]
-    fn buf_rem_extra(&self, extra: usize) -> Sub {
-        let off = self.cur().pos.offset + extra;
         Sub::new(off, self.src.len() - off)
     }
 
@@ -557,31 +534,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
         c.pos.col = 1;
     }
 
-    fn peek_next_line(&self, pos: usize) -> Sub {
-        let buf: &[u8] = &*self.src;
-        let pos = if pos == NPOS {
-            self.cur().pos.offset
-        } else {
-            pos
-        };
-        if pos >= buf.len() {
-            return Sub::empty();
-        }
-        // look for the next newline chars, and jump to the right of those
-        let rem = from_next_line(Sub::new(pos, buf.len() - pos), buf);
-        if rem.is_empty() {
-            return rem;
-        }
-        // now get everything up to and including the following newline chars
-        let mut nlpos = rem.first_of(buf, "\r\n");
-        if nlpos != NPOS && nlpos + 1 < rem.len {
-            let a = buf[rem.off + nlpos];
-            let b = buf[rem.off + nlpos + 1];
-            nlpos += extend_from_combined_newline(a, b);
-        }
-        rem.left_of(nlpos, true)
-    }
-
     // -----------------------------------------------------------------------
     // skipping helpers
     // -----------------------------------------------------------------------
@@ -653,8 +605,23 @@ impl<'a, H: EventSink> Parser<'a, H> {
         Ok(())
     }
 
+    #[inline(always)]
     fn maybe_scan_following_colon(&mut self) -> bool {
         let rem = self.cur().line_contents.rem;
+        // A key is normally followed immediately by `: `. Avoid the general
+        // whitespace scan for this overwhelmingly common case.
+        if rem.len > 0 && self.src[rem.off] == b':' {
+            let mut pos = 1;
+            if pos < rem.len {
+                if self.src[rem.off + pos] == b' ' {
+                    pos += 1;
+                } else {
+                    return false;
+                }
+            }
+            self.line_progressed(pos);
+            return true;
+        }
         let pos = rem.first_not_of(self.src, " \t");
         if pos != NPOS {
             if self.src[rem.off + pos] == b':' {
@@ -1128,6 +1095,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
         Ok(true)
     }
 
+    #[inline(always)]
     fn annotate_key(&mut self) -> Result<(), ParseError> {
         if self.pending_anchors.num_entries > 0 {
             if self.pending_anchors.num_entries == 1 {
@@ -1150,6 +1118,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
         Ok(())
     }
 
+    #[inline(always)]
     fn annotate_val(&mut self) -> Result<(), ParseError> {
         if self.pending_anchors.num_entries > 0 {
             if self.pending_anchors.num_entries == 1 {
@@ -1281,8 +1250,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
             match curr {
                 None => curr = Some(ann),
                 Some(c) => {
-                    if ann.line > c.line || (ann.line <= c.line && ann.indentation < c.indentation)
-                    {
+                    if ann.line > c.line || ann.indentation < c.indentation {
                         curr = Some(ann);
                     }
                 }
@@ -1292,8 +1260,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
             match curr {
                 None => curr = Some(ann),
                 Some(c) => {
-                    if ann.line > c.line || (ann.line <= c.line && ann.indentation < c.indentation)
-                    {
+                    if ann.line > c.line || ann.indentation < c.indentation {
                         curr = Some(ann);
                     }
                 }
@@ -1377,7 +1344,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
             self.line_progressed(t.len);
             let orig = t;
             let resolved = Span::source(t.off as u32, t.len as u32);
-            #[cfg(feature = "alloc")]
             let resolved = if self.opts.resolve_tags_all_enabled()
                 || (self.opts.resolve_tags_enabled()
                     && is_custom_tag_bytes(&self.src[t.off..t.off + t.len]))
@@ -1634,15 +1600,19 @@ impl<'a, H: EventSink> Parser<'a, H> {
             Err(FilterError::Capacity { required }) => {
                 let len = required;
                 let dst = self.handler.alloc_arena(len).map_err(|e: CapacityError| {
-                    let _ = e;
-                    self.err("arena capacity exceeded")
+                    let mut err = self.err("arena capacity exceeded");
+                    err.capacity = Some(e);
+                    err
                 })?;
                 let start = dst.start() as usize;
                 let out = {
                     let arena = self.handler.arena_mut();
                     let src = &self.src;
                     let subject = &src[s.off..s.off + s.len];
-                    filter::filter_dquoted(subject, &mut arena[start..start + len])
+                    match arena.get_mut(start..start.saturating_add(len)) {
+                        Some(out) => filter::filter_dquoted(subject, out),
+                        None => return Ok(Span::arena(dst.start(), len as u32)),
+                    }
                 };
                 match out {
                     Ok(w) => Ok(Span::arena(dst.start(), w as u32)),
@@ -1775,14 +1745,18 @@ impl<'a, H: EventSink> Parser<'a, H> {
             Ok(Span::source((s.off - 1) as u32, (s.len + 1) as u32))
         } else {
             let dst = self.handler.alloc_arena(s.len + 1).map_err(|e| {
-                let _ = e;
-                self.err("arena capacity exceeded")
+                let mut err = self.err("arena capacity exceeded");
+                err.capacity = Some(e);
+                err
             })?;
             let start = dst.start() as usize;
+            if let Some(out) = self
+                .handler
+                .arena_mut()
+                .get_mut(start..start.saturating_add(s.len + 1))
             {
-                let arena = self.handler.arena_mut();
-                arena[start..start + s.len].copy_from_slice(&self.src[s.off..s.off + s.len]);
-                arena[start + s.len] = b'\n';
+                out[..s.len].copy_from_slice(&self.src[s.off..s.off + s.len]);
+                out[s.len] = b'\n';
             }
             Ok(Span::arena(dst.start(), (s.len + 1) as u32))
         }
@@ -1883,8 +1857,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
             let next_line = s.sub(offs + 1);
             let next_line_indentation = next_line.first_not_of(self.src, " ");
             if next_line_indentation != NPOS {
-                let nl = next_line.first(self.src[0..0].len()); // placeholder, replaced below
-                let _ = nl;
                 let end = next_line.first_of(self.src, "\n\r");
                 let next_line = next_line.first(if end == NPOS { next_line.len } else { end });
                 if next_line_indentation >= self.cur().indref {
@@ -1941,17 +1913,14 @@ impl<'a, H: EventSink> Parser<'a, H> {
         let mut col = 0usize;
         let mut offs = 0usize;
         let mut needs_filter = false;
-        let mut ended = false;
         while offs < s.len {
             let c = self.src[s.off + offs];
             match c {
                 b',' | b']' => {
-                    ended = true;
                     break;
                 }
                 b'\n' => {
                     if !self.plain_newline(s, offs)? {
-                        ended = true;
                         break;
                     }
                     // C++ sets col to size_t(-1) so the loop increment
@@ -1973,7 +1942,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
                             }
                         }
                         if next == b' ' || next == b',' || next == b'\n' || next == b']' {
-                            ended = true;
                             break;
                         }
                     } else {
@@ -1987,7 +1955,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
                     if offs > 0 {
                         let prev = self.src[s.off + offs - 1];
                         if prev == b' ' {
-                            ended = true;
                             break;
                         }
                     }
@@ -2008,7 +1975,6 @@ impl<'a, H: EventSink> Parser<'a, H> {
             offs += 1;
             col = col.wrapping_add(1);
         }
-        let _ = ended;
         self.line_progressed(col);
         let scalar = s.first(offs);
         let scalar = scalar.trimr(self.src, " ");
@@ -2229,14 +2195,27 @@ impl<'a, H: EventSink> Parser<'a, H> {
         let start_offset = self.cur().pos.offset;
         let start_line = self.cur().pos.line;
         let mut needs_filter = false;
+        let plain_key = self.has_any(Flags::RKEY | Flags::QMRK);
         let mut s = s;
         'outer: loop {
             let mut i = 0usize;
             while i < s.len {
-                // Find the next suspicious character with a SWAR scan.
+                // Keys are commonly just a few bytes. Check their first word
+                // directly instead of setting up SWAR to find a colon one or
+                // two bytes ahead; longer keys and all values retain the scan.
                 let Some(offset) = ({
                     let src: &[u8] = &self.src[..];
-                    crate::swar::find_byte2(&src[s.off + i..s.off + s.len], b':', b'#')
+                    let bytes = &src[s.off + i..s.off + s.len];
+                    if plain_key {
+                        let prefix = bytes.len().min(8);
+                        match bytes[..prefix].iter().position(|&b| b == b':' || b == b'#') {
+                            Some(pos) => Some(pos),
+                            None => crate::swar::find_byte2(&bytes[prefix..], b':', b'#')
+                                .map(|pos| prefix + pos),
+                        }
+                    } else {
+                        crate::swar::find_byte2(bytes, b':', b'#')
+                    }
                 }) else {
                     break;
                 };
@@ -2277,9 +2256,18 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             let line_len = s.len;
             self.line_progressed(line_len);
-            let mut next_peeked = self.peek_next_line(self.cur().pos.offset);
-            next_peeked = next_peeked.trimr(self.src, "\n\r");
-            let next_indentation = next_peeked.first_not_of(self.src, " ");
+            // Probe the next line directly. peek_next_line() followed by
+            // scan_line() would find its newline and indentation twice, and
+            // would first search for the current newline even though its size
+            // already tells us where the next line starts.
+            let next_offset = {
+                let c = self.cur();
+                c.pos.offset + c.line_contents.full.len - c.line_contents.num_cols
+            };
+            let mut next_line = LineContents::default();
+            next_line.reset_with_next_line(self.src, next_offset);
+            let next_peeked = next_line.rem;
+            let next_indentation = next_line.indentation;
             if next_indentation < indentation {
                 break 'outer;
             } else if next_indentation == 0 && next_peeked.len > 0 {
@@ -2298,10 +2286,13 @@ impl<'a, H: EventSink> Parser<'a, H> {
                     _ => {}
                 }
             }
-            // load with next line
+            // Commit the probed line only when the scalar continues.
             if !self.finished_file() {
-                self.line_ended();
-                self.scan_line();
+                let c = self.curr();
+                c.pos.offset = next_offset;
+                c.pos.line += 1;
+                c.pos.col = 1;
+                c.line_contents = next_line;
             } else {
                 break 'outer;
             }
@@ -4020,7 +4011,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
     }
 
     // -----------------------------------------------------------------------
-    // slices still to land
+    // block containers
     // -----------------------------------------------------------------------
 
     fn handle_seq_block(&mut self) -> Result<(), ParseError> {
@@ -4347,7 +4338,13 @@ impl<'a, H: EventSink> Parser<'a, H> {
     fn handle_map_block(&mut self) -> Result<(), ParseError> {
         loop {
             let step = {
-                self.maybe_skip_comment()?;
+                let rem = self.cur().line_contents.rem;
+                if rem.len > 0 {
+                    let first = self.src[rem.off];
+                    if first == b' ' || first == b'\t' || first == b'#' {
+                        self.maybe_skip_comment()?;
+                    }
+                }
                 if self.cur().line_contents.rem.len == 0 {
                     MapStep::Again
                 } else if self.has_any(Flags::RKEY) {
@@ -4433,10 +4430,8 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             self.handle_colon()?;
             self.maybe_skip_whitespace_tokens();
-        } else if first == b'|' {
-            return Err(self.err("block map: literal keys must be enclosed in '?'"));
-        } else if first == b'>' {
-            return Err(self.err("block map: folded keys must be enclosed in '?'"));
+        } else if first == b'|' || first == b'>' {
+            return self.map_block_key_cold(first, rem, startindent, startline);
         } else if let Some(sc) = self.scan_scalar_plain_map()? {
             let ind = self.cur().indref;
             let filtered = self.filter_val_plain(sc, ind)?;
@@ -4448,6 +4443,26 @@ impl<'a, H: EventSink> Parser<'a, H> {
             }
             self.handle_colon()?;
             self.maybe_skip_whitespace_tokens();
+        } else {
+            return self.map_block_key_cold(first, rem, startindent, startline);
+        }
+        Ok(MapStep::Again)
+    }
+
+    /// Rare `RKEY` tokens, kept out of the inlined scalar-key fast paths.
+    #[cold]
+    #[inline(never)]
+    fn map_block_key_cold(
+        &mut self,
+        first: u8,
+        rem: Sub,
+        startindent: usize,
+        startline: usize,
+    ) -> Result<MapStep, ParseError> {
+        if first == b'|' {
+            return Err(self.err("block map: literal keys must be enclosed in '?'"));
+        } else if first == b'>' {
+            return Err(self.err("block map: folded keys must be enclosed in '?'"));
         } else if first == b'?' {
             self.addrem_flags(Flags::QMRK, Flags::RKEY);
             self.line_progressed(1);
@@ -4667,7 +4682,22 @@ impl<'a, H: EventSink> Parser<'a, H> {
             self.line_progressed(1);
             self.maybe_skip_whitespace_tokens();
             return Ok(MapStep::Finish);
-        } else if first == b'[' {
+        } else {
+            return self.map_block_val_cold(first, startindent, startline);
+        }
+        Ok(MapStep::Again)
+    }
+
+    /// Rare `RVAL` tokens, kept out of the inlined scalar-value fast paths.
+    #[cold]
+    #[inline(never)]
+    fn map_block_val_cold(
+        &mut self,
+        first: u8,
+        startindent: usize,
+        startline: usize,
+    ) -> Result<MapStep, ParseError> {
+        if first == b'[' {
             self.addrem_flags(Flags::RNXT, Flags::RVAL);
             self.annotate_val()?;
             self.handler.begin_seq_val_flow()?;
@@ -4796,6 +4826,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
 
     /// The `QMRK` state of `_handle_map_block`
     /// (`_handle_map_block_qmrk`).
+    #[inline(never)]
     fn map_block_qmrk(&mut self) -> Result<MapStep, ParseError> {
         // handle indentation
         if self.cur().at_line_beginning() {
@@ -5002,6 +5033,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
 
     /// The `RKCL` state of `_handle_map_block`
     /// (`_handle_map_block_rkcl`): read the key colon after a QMRK.
+    #[inline(never)]
     fn map_block_rkcl(&mut self) -> Result<MapStep, ParseError> {
         // handle indentation
         if self.cur().at_line_beginning() {
@@ -5506,30 +5538,6 @@ fn scan_dquot_line(line: &[u8]) -> (QuotedScan, bool) {
     (QuotedScan::Continue, needs_filter)
 }
 
-/// `_extend_from_combined_newline`.
-#[inline(always)]
-fn extend_from_combined_newline(nl: u8, following: u8) -> usize {
-    ((nl == b'\n' && following == b'\r') || (nl == b'\r' && following == b'\n')) as usize
-}
-
-/// `_from_next_line`: look for the next newline chars and jump to the right.
-fn from_next_line(rem: Sub, buf: &[u8]) -> Sub {
-    let nlpos = rem.first_of(buf, "\r\n");
-    if nlpos == NPOS {
-        return Sub::empty();
-    }
-    let nl = buf[rem.off + nlpos];
-    let rem = rem.right_of(nlpos, false);
-    if rem.is_empty() {
-        return Sub::empty();
-    }
-    if extend_from_combined_newline(nl, buf[rem.off]) != 0 {
-        rem.sub(1)
-    } else {
-        rem
-    }
-}
-
 fn isdirective(s: Sub, buf: &[u8], dir: &str) -> bool {
     if s.begins_with(buf, dir) {
         let rest = s.sub(dir.len());
@@ -5539,7 +5547,6 @@ fn isdirective(s: Sub, buf: &[u8], dir: &str) -> bool {
     }
 }
 
-#[cfg(feature = "alloc")]
 fn is_custom_tag_bytes(tag: &[u8]) -> bool {
     tag.len() > 2
         && tag[0] == b'!'
@@ -5581,12 +5588,9 @@ pub fn parse_in_place<H: EventSink>(
     // truncating the offsets.
     if src.len() > u32::MAX as usize {
         return Err(ParseError {
-            pos: Location {
-                offset: 0,
-                line: 1,
-                col: 1,
-            },
+            pos: Location::default(),
             msg: "source is too large",
+            capacity: None,
         });
     }
     let mut parser = Parser::new(sink, src, opts);
@@ -5603,31 +5607,12 @@ pub fn parse_json_in_place<H: EventSink>(
 ) -> Result<H, ParseError> {
     if src.len() > u32::MAX as usize {
         return Err(ParseError {
-            pos: Location {
-                offset: 0,
-                line: 1,
-                col: 1,
-            },
+            pos: Location::default(),
             msg: "source is too large",
+            capacity: None,
         });
     }
     let mut parser = Parser::new(sink, src, opts);
     parser.parse_json()?;
     Ok(parser.into_handler())
 }
-
-#[allow(dead_code)]
-const _: usize = NPOS;
-#[allow(dead_code)]
-const _CH: Chomp = Chomp::Clip;
-#[allow(dead_code)]
-const _O: Origin = Origin::Source;
-#[allow(dead_code)]
-const _E: Evt = Evt(0);
-#[allow(dead_code)]
-const _LC: LineContents = LineContents {
-    rem: Sub { off: 0, len: 0 },
-    full: Sub { off: 0, len: 0 },
-    num_cols: 0,
-    indentation: 0,
-};

@@ -1,16 +1,10 @@
-//! Integer event bits — the public event vocabulary of the parser
-//! (port of `ext/rapidyaml/src_extra/c4/yml/extra/event_ints.hpp`).
+//! Integer event bits — the public event vocabulary of the parser.
 //!
-//! The parser emits a flat array of `i32` slots: a flag-only event occupies
-//! one slot, and a string-bearing event ([`Evt::WSTR`]/[`Evt::RREF`]) occupies three
-//! (`bits, offset, length`) and sets [`Evt::PEX2`] on the following slot so the
-//! array can also be walked backwards. String offsets index the source
-//! buffer, or the arena when [`Evt::AREN`] is set.
-//!
-//! All bit values are kept verbatim from C++ so that oracle comparisons are
-//! strict and byte-identical.
+//! The parser emits a flat array of `i32` slots. A flag-only event takes one
+//! slot; a string-bearing event takes three (`bits, offset, length`). String
+//! offsets index the source buffer or the arena.
 
-/// Integer event bits (`evt_bits` in C++: `int32_t`).
+/// Integer event bits.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(transparent)]
 pub struct Evt(pub i32);
@@ -22,7 +16,6 @@ impl Evt {
     pub const KEY: Evt = Evt(1 << 0);
     /// as value
     pub const VAL: Evt = Evt(1 << 1);
-    /// YAML event scopes
     /// scope: begin
     pub const BEG: Evt = Evt(1 << 2);
     /// scope: end
@@ -35,25 +28,24 @@ impl Evt {
     pub const DOC: Evt = Evt(1 << 6);
     /// scope: stream
     pub const STRM: Evt = Evt(1 << 7);
-    /// begin seq    (+SEQ in test suite events)
+    /// begin seq
     pub const BSEQ: Evt = Evt((1 << 2) | (1 << 4));
-    /// end seq      (-SEQ)
+    /// end seq
     pub const ESEQ: Evt = Evt((1 << 3) | (1 << 4));
-    /// begin map    (+MAP)
+    /// begin map
     pub const BMAP: Evt = Evt((1 << 2) | (1 << 5));
-    /// end map      (-MAP)
+    /// end map
     pub const EMAP: Evt = Evt((1 << 3) | (1 << 5));
-    /// begin doc    (+DOC)
+    /// begin doc
     pub const BDOC: Evt = Evt((1 << 2) | (1 << 6));
-    /// end doc      (-DOC)
+    /// end doc
     pub const EDOC: Evt = Evt((1 << 3) | (1 << 6));
-    /// begin stream (+STR)
+    /// begin stream
     pub const BSTR: Evt = Evt((1 << 2) | (1 << 7));
-    /// end stream   (-STR)
+    /// end stream
     pub const ESTR: Evt = Evt((1 << 3) | (1 << 7));
 
-    /// YAML string events
-    /// scalar (=VAL in test suite events)
+    /// scalar
     pub const SCLR: Evt = Evt(1 << 8);
     /// alias: *anchor
     pub const ALIA: Evt = Evt(1 << 9);
@@ -61,7 +53,6 @@ impl Evt {
     pub const ANCH: Evt = Evt(1 << 10);
     /// !tag
     pub const TAG: Evt = Evt(1 << 11);
-    // directives
     /// `\%YAML <version>`
     pub const YAML: Evt = Evt(1 << 12);
     /// `\%TAG <handle> ........`
@@ -69,7 +60,6 @@ impl Evt {
     /// `\%TAG ........ <prefix>`
     pub const TAGP: Evt = Evt(1 << 14);
 
-    /// YAML style flags
     /// scalar: plain
     pub const PLAI: Evt = Evt(1 << 15);
     /// scalar: single-quoted (')
@@ -89,25 +79,20 @@ impl Evt {
     /// alias for use with docs
     pub const EXPL: Evt = Evt(1 << 21);
 
-    //-------------------------------------------------------------------------
-    // NON-YAML FLAGS
-
-    /// mask of all events that encode a string following the event (the next
-    /// two slots are the string's offset and length).
+    /// mask of all events that encode a string following the event.
     pub const WSTR: Evt =
         Evt((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14));
 
     /// the string was placed in the arena (implies [`Evt::WSTR`]).
     pub const AREN: Evt = Evt(1 << 22);
 
-    /// resolved reference: followed by two extra ints (first/last referred
-    /// event positions).
+    /// resolved reference: followed by two extra ints.
     pub const RREF: Evt = Evt(1 << 23);
 
-    /// reserved (rope-like buffers)
+    /// reserved
     pub const JUMP: Evt = Evt(1 << 24);
 
-    /// reserved (64-bit integers)
+    /// reserved
     pub const QWRD: Evt = Evt(1 << 25);
 
     /// the previous event is followed by two extra ints (look-back).
@@ -121,16 +106,15 @@ impl Evt {
                 | (1 << 24),
         );
 
-    // flow style flags
-    /// same as c4::yml::FLOW_SL
+    /// flow collection on a single line
     pub const FSL: Evt = Evt(1 << 27);
-    /// same as c4::yml::FLOW_ML1
+    /// multi-line flow collection
     pub const FML1: Evt = Evt(1 << 28);
-    /// same as c4::yml::FLOW_MLN
+    /// multi-line flow collection
     pub const FMLN: Evt = Evt(1 << 29);
-    /// FML1|FMLN
+    /// any multi-line flow style (FML1 | FMLN)
     pub const FMLX: Evt = Evt((1 << 28) | (1 << 29));
-    /// same as c4::yml::FLOW_SPC
+    /// flow container emits spaces after commas
     pub const FSPC: Evt = Evt(1 << 30);
 }
 
@@ -178,7 +162,7 @@ impl core::ops::BitOr for Evt {
 impl core::ops::BitOrAssign for Evt {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Evt) {
-        self.0 |= rhs.0;
+        self.0 |= rhs.0
     }
 }
 
@@ -197,8 +181,7 @@ pub fn nextstep(bits: Evt) -> i32 {
     if bits.has_any(Evt::EXT2) { 3 } else { 1 }
 }
 
-/// Backward step (the slot carries [`Evt::PEX2`] when the previous event
-/// had two extra ints).
+/// Backward step.
 #[inline(always)]
 pub fn prevstep(bits: Evt) -> i32 {
     if bits.has_any(Evt::PEX2) { 3 } else { 1 }
@@ -210,7 +193,6 @@ mod tests {
 
     #[test]
     fn bit_values_match_cpp() {
-        // pinned against ext/rapidyaml/src_extra/c4/yml/extra/event_ints.hpp
         assert_eq!(Evt::KEY.0, 1 << 0);
         assert_eq!(Evt::VAL.0, 1 << 1);
         assert_eq!(Evt::BSEQ.0, 0x14);

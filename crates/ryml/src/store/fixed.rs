@@ -1,7 +1,6 @@
-//! Caller-provided fixed-slice backends (T3). No allocation, ever: growth
-//! fails with the required capacity, which the capacity sweep (plan §8.4)
-//! exercises at every boundary.
-
+//! Caller-provided fixed-slice backends. No allocation.
+//!
+//! Growth fails with the required capacity instead of allocating more.
 use super::{ByteStore, NodeStore};
 use crate::error::CapacityError;
 use crate::id::NodeId;

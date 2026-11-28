@@ -81,6 +81,43 @@ fn empty_and_null_scalars() {
     assert!(tree.has_val(c));
     assert_eq!(tree.val(b), Some(&b""[..]));
     assert_eq!(tree.val(c), Some(&b""[..]));
+    assert!(tree.val_is_null(a));
+    assert!(tree.val_is_null(b));
+    // Quoting suppresses YAML's plain-scalar null spellings and empty null.
+    assert!(!tree.val_is_null(c));
+}
+
+#[test]
+fn null_spellings_match_ryml() {
+    let tree = parse::parse_tree(b"[~, null, Null, NULL, Nullx, NULLS, '', '~', \"null\", '',]\n")
+        .unwrap();
+    let items = children(&tree, tree.root());
+    let nulls: Vec<bool> = items.iter().map(|&id| tree.val_is_null(id)).collect();
+    assert_eq!(
+        nulls,
+        [
+            true, true, true, true, false, false, false, false, false, false
+        ]
+    );
+}
+
+#[test]
+fn refs_and_type_predicates() {
+    let tree = parse::parse_tree(b"base: &a value\nref: *a\n").unwrap();
+    let root = tree.root();
+    let base = tree.find_child(root, b"base").unwrap();
+    let alias = tree.find_child(root, b"ref").unwrap();
+    assert!(tree.is_keyval(base));
+    assert!(!tree.is_val(base));
+    assert!(tree.has_anchor(base));
+    assert!(tree.has_val_anchor(base));
+    assert!(!tree.has_key_anchor(base));
+    assert!(tree.is_ref(alias));
+    assert!(tree.is_val_ref(alias));
+    assert!(!tree.is_key_ref(alias));
+    assert_eq!(tree.val_ref(alias), Some(&b"a"[..]));
+    assert_eq!(tree.key_ref(alias), None);
+    assert_eq!(tree.val_anchor(alias), None);
 }
 
 #[test]

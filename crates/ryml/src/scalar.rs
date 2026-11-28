@@ -1,12 +1,11 @@
-//! Key/value scalar storage: three optional spans, mirroring `NodeScalar`.
+//! Key/value scalar storage: three optional spans.
 
 use crate::span::Span;
 
 /// The tag, scalar and anchor views of one side (key or val) of a node.
 ///
-/// `None` and `Some(empty)` are distinct states, matching ryml's null view
-/// versus present-but-empty view (`NodeScalar::clear()` versus an
-/// empty-but-set scalar).
+/// `None` and `Some(empty)` are distinct states: `None` means the scalar was
+/// never set, `Some(empty)` means it was set to an empty value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scalar {
     tag: Option<Span>,
@@ -45,7 +44,7 @@ impl Scalar {
         self.anchor = anchor;
     }
 
-    /// Reset all three views to unset, like `NodeScalar::clear()`.
+    /// Reset all three views to unset.
     pub fn clear(&mut self) {
         *self = Self::default();
     }

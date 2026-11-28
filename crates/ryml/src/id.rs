@@ -2,10 +2,8 @@
 
 /// An index into the node array.
 ///
-/// `NONE` replaces C++'s `NONE = (id_type)-1` sentinel and occupies the top
-/// `u32` value, so the 4-billion-node ceiling is `u32::MAX - 1` live slots;
-/// reaching it is reported as a capacity error (plan §6.1). Node identity
-/// survives node-array growth, unlike a pointer.
+/// `NONE` is the absent-id sentinel. Node identity survives node-array growth,
+/// unlike a pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct NodeId(u32);
@@ -17,7 +15,7 @@ impl Default for NodeId {
 }
 
 impl NodeId {
-    /// The absent-id sentinel (C++ `NONE`).
+    /// The absent-id sentinel.
     pub const NONE: NodeId = NodeId(u32::MAX);
     /// The root id: always the first slot.
     pub const ROOT: NodeId = NodeId(0);

@@ -1,4 +1,8 @@
 //! Byte spans: offsets, not pointers. Resolved to slices only on access.
+//!
+//! A span addresses bytes in a buffer: which buffer, where it starts,
+//! how long it is. No pointers or references — just numbers that stay valid
+//! even when the underlying buffer grows.
 
 /// Which buffer a [`Span`] addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,11 +16,8 @@ pub enum Origin {
 
 /// A `(origin, start, len)` triple addressing bytes in the source or arena.
 ///
-/// Offsets survive buffer growth, which deletes C++ ryml's O(nodes) arena
-/// relocation pass (`Tree::_relocate`) entirely. The layout is 12 bytes, and
-/// `Option<Span>` is also 12: the discriminant lives in `Span`'s padding
-/// bytes (a compiler layout optimization, pinned by a test — if a toolchain
-/// change alters it, that is measured before Phase 7 packing decisions).
+/// Offsets survive buffer growth. The layout is 12 bytes, and `Option<Span>`
+/// is also 12: the discriminant lives in `Span`'s padding bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     origin: Origin,
@@ -56,15 +57,15 @@ impl Span {
     }
 
     /// Whether the span covers zero bytes. An empty span is still present;
-    /// absence is `Option<Span>::None`, matching ryml's null vs empty views.
+    /// absence is `Option<Span>::None`.
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }
 
     /// Resolve against the two candidate buffers.
     ///
-    /// Returns `None` when the span is out of bounds for its origin buffer
-    /// (including on arithmetic overflow), never panics.
+    /// Returns `None` when the span is out of bounds for its origin buffer,
+    /// never panics.
     pub fn resolve<'a>(self, source: &'a [u8], arena: &'a [u8]) -> Option<&'a [u8]> {
         let buf = match self.origin {
             Origin::Source => source,
@@ -82,9 +83,6 @@ mod tests {
 
     #[test]
     fn layout_baseline() {
-        // 12-byte spans; the padding bytes host the Option discriminant.
-        // If a toolchain change alters these, the change is measured before
-        // any Phase 7 packing decision.
         assert_eq!(core::mem::size_of::<Span>(), 12);
         assert_eq!(core::mem::size_of::<Option<Span>>(), 12);
     }

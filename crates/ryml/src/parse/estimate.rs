@@ -1,12 +1,8 @@
-//! Source-based node-capacity estimation (port of
-//! `src/c4/yml/parse.cpp:146-400`).
+//! Source-based node-capacity estimation.
 //!
-//! The estimator counts node-adding bytes (`\n`, `,`, `[`, `{`, and `- ` /
-//! `-\n`) with word-at-a-time SWAR arithmetic. Sources larger than four
-//! 16 KiB windows are sampled at the start, one third, two thirds and the end,
-//! then the count is scaled to the source length. The result is only a hint:
-//! it is used to reserve node slots before parsing, never to reject input.
-
+//! Counts node-adding bytes in the source to guess how many node slots a
+/// parse will need. Used to reserve capacity before parsing; the result is
+/// only a hint, never a rejection criterion.
 use crate::parse::engine::ParserOptions;
 use crate::{CapacityError, Tree};
 
@@ -48,8 +44,7 @@ fn sum_bytes(w: u64) -> u32 {
     (pairs.wrapping_mul(LANES) >> 48) as u32
 }
 
-/// Count the nodes that `src` is expected to produce, including the root
-/// (C++ `estimate_tree_capacity`).
+/// Count the nodes that `src` is expected to produce, including the root.
 ///
 /// The count saturates at `u32::MAX`, the largest representable node id.
 pub fn estimate_tree_capacity(src: &[u8]) -> u32 {

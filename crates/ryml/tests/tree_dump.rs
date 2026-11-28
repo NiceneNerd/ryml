@@ -104,6 +104,15 @@ fn render(yaml: &[u8]) -> String {
     out.push_str("ok\n");
     out.push_str(&format!("size {}\n", tree.size()));
     out.push_str(&format!("root {}\n", tree.root().get()));
+    out.push_str(&format!("tags {}\n", tree.num_tag_directives()));
+    for directive in tree.tag_directives() {
+        out.push_str(&format!(
+            "td {} {} {}\n",
+            view(&tree, Some(directive.handle)),
+            view(&tree, Some(directive.prefix)),
+            link(directive.doc_id.into_option()),
+        ));
+    }
     for id in 0..tree.size() {
         let id = ryml::NodeId::new(id);
         let node = tree.node(id);

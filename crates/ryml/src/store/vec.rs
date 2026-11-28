@@ -1,5 +1,7 @@
-//! Growable `Vec` backends (T1/T2), the gate-bearing storage (D5).
-
+//! Growable `Vec`-based storage backends.
+//!
+//! Node and arena storage over `Vec` with geometric growth. Used by the owning
+/// `Tree` tier.
 use super::{ByteStore, NodeStore};
 use crate::error::CapacityError;
 use crate::id::NodeId;

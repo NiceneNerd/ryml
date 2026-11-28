@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
+documentation = "https://docs.rs/ryml"
 keywords = ["yaml", "json", "parser", "no-std", "rapidyaml"]
 categories = ["parser-implementations", "no-std", "encoding"]
 # repository/homepage are added by the maintainer at release time (D19).
@@ -54,6 +55,35 @@ required-features = ["alloc"]
 name = "tree_api"
 path = "tests/tree_api.rs"
 required-features = ["alloc"]
+
+[[test]]
+name = "tree_mutation"
+path = "tests/tree_mutation.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "parse_lifecycle"
+path = "tests/parse_lifecycle.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "emit_diff"
+path = "tests/emit_diff.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "fixed_parse"
+path = "tests/fixed_parse.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "resolve_diff"
+path = "tests/resolve_diff.rs"
+required-features = ["alloc"]
+
+[[test]]
+name = "scalar_write"
+path = "tests/scalar_write.rs"
 
 [lints.rust]
 missing_docs = "deny"

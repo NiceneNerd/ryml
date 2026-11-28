@@ -1,21 +1,10 @@
-//! Scalar filtering: the three processors and the per-style filters, ported
-//! from C++ `filter_processor.hpp` and the `ParseEngine::_filter_*` methods
-//! in `parse_engine.def.hpp`.
+//! Scalar filtering: per-style filters for plain, single-quoted,
+//! double-quoted, literal and folded block scalars.
 //!
-//! The port mirrors **release-mode C++** (`RYML_ASSERT_*` compiled out); every
-//! place where C++ relies on an assertion to uphold an invariant keeps that
-//! invariant as a comment instead of a runtime check, so behaviour matches
-//! the oracle build byte-for-byte.
-//!
-//! Writes past the write capacity are counted (`wpos`, `maxcap`) even when
-//! they cannot be stored: the no-resize event handler and the fixed-buffer
-//! writer both depend on "required size" being known after the fact (§6.5).
-//! `SrcDst::set_at` is the one C++ write that is *not* capacity-guarded
-//! (release-mode C++ writes out of bounds there when a caller overflows); the
-//! Rust port drops the write instead — memory safety — and the differential
-//! oracle runs C++ with guard slack so the compared region is unaffected.
+//! Filter a scalar subject into a destination buffer, or in place. When the
+//! destination is too small, the filter reports the required length so the
+//! caller can retry with more room.
 
-use crate::error::CapacityError;
 use core::fmt;
 
 /// The chomping indicator of a block scalar (C++ `BlockChomp_e`).
@@ -43,6 +32,15 @@ pub enum FilterError {
         /// The read position at which the error was found.
         pos: usize,
     },
+    /// An in-place subject or write range was outside the supplied buffer.
+    InvalidRange {
+        /// The requested subject length.
+        len: usize,
+        /// The requested write capacity.
+        cap: usize,
+        /// The actual buffer length.
+        buf_len: usize,
+    },
 }
 
 impl fmt::Display for FilterError {
@@ -52,40 +50,23 @@ impl fmt::Display for FilterError {
                 write!(f, "filter destination too small: {required} required")
             }
             FilterError::Syntax { pos } => write!(f, "filter syntax error at {pos}"),
+            FilterError::InvalidRange { len, cap, buf_len } => write!(
+                f,
+                "invalid in-place filter range: len={len}, cap={cap}, buffer length={buf_len}"
+            ),
         }
     }
 }
 
 impl core::error::Error for FilterError {}
 
-impl From<FilterError> for CapacityError {
-    fn from(e: FilterError) -> Self {
-        match e {
-            FilterError::Capacity { required } => CapacityError {
-                resource: crate::error::Resource::Arena,
-                required: Some(required),
-            },
-            FilterError::Syntax { pos } => CapacityError {
-                // A syntax failure surfaced through a capacity-shaped API;
-                // the parser maps it to a parse error at its own boundary.
-                resource: crate::error::Resource::Arena,
-                required: Some(pos),
-            },
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // processors
 // ---------------------------------------------------------------------------
 
 /// The set of characters which stop a bulk copy run in the style filters.
-///
-/// The C++ filters copy one character at a time; this port copies the
-/// maximal run of ordinary characters at once, which is equivalent (the
-/// write position never overtakes the read position) and faster.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StopSet {
+pub(crate) enum StopSet {
     /// Plain style: space, newline, carriage return.
     Plain,
     /// Single-quoted style: space, tab, newline, carriage return, quote.
@@ -95,16 +76,6 @@ pub enum StopSet {
 }
 
 impl StopSet {
-    /// Whether `b` ends the run.
-    #[inline(always)]
-    pub fn contains(self, b: u8) -> bool {
-        match self {
-            StopSet::Plain => b == b' ' || b == b'\n' || b == b'\r',
-            StopSet::Squoted => b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'\'',
-            StopSet::Dquoted => b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'\\',
-        }
-    }
-
     /// The first stop byte in `haystack` (SWAR-accelerated; the plain set is
     /// narrower, so it uses the three-byte scan).
     #[inline(always)]
@@ -117,7 +88,7 @@ impl StopSet {
     }
 }
 
-/// The shared mechanical surface of the three C++ filter processors.
+/// The shared mechanical surface of the filter processors.
 trait Processor {
     /// The current subject (for `InplaceMid` the length grows in place).
     fn src(&self) -> &[u8];
@@ -169,7 +140,7 @@ trait Processor {
 }
 
 /// C++ `FilterProcessorSrcDst`: separate source and destination.
-pub struct SrcDst<'a> {
+pub(crate) struct SrcDst<'a> {
     src: &'a [u8],
     dst: &'a mut [u8],
     rpos: usize,
@@ -301,7 +272,7 @@ impl Processor for SrcDst<'_> {
 
 /// C++ `FilterProcessorInplaceEndExtending`: in place; growth only at the
 /// end, so no character can be left unfiltered.
-pub struct InplaceEnd<'a> {
+pub(crate) struct InplaceEnd<'a> {
     buf: &'a mut [u8],
     /// The subject length (constant for this processor).
     len: usize,
@@ -436,7 +407,7 @@ impl Processor for InplaceEnd<'_> {
 /// anywhere, so characters can be left unfiltered when there is no slack
 /// (only double-quoted `\L`/`\P` in practice). The parser then retries into
 /// the arena.
-pub struct InplaceMid<'a> {
+pub(crate) struct InplaceMid<'a> {
     buf: &'a mut [u8],
     /// The subject length — grows when the unread tail is shifted right.
     len: usize,
@@ -671,7 +642,7 @@ fn hex_val(c: u8) -> Option<u32> {
 }
 
 /// c4core `decode_code_point`: standard UTF-8 encoding, with C++'s absence of
-/// surrogate rejection (byte-oriented parity, D15).
+/// surrogate rejection.
 fn decode_code_point(code: u32) -> Option<([u8; 4], usize)> {
     match code {
         0x00..=0x7f => Some(([code as u8, 0, 0, 0], 1)),
@@ -1300,6 +1271,14 @@ fn filter_block_folded_impl<P: Processor>(
 // public entry points (srcdst and in-place, matching the C++ engine API)
 // ---------------------------------------------------------------------------
 
+fn check_inplace_range(buf_len: usize, len: usize, cap: usize) -> Result<(), FilterError> {
+    if len <= cap && cap <= buf_len {
+        Ok(())
+    } else {
+        Err(FilterError::InvalidRange { len, cap, buf_len })
+    }
+}
+
 macro_rules! entry_points {
     ($filter:ident, $in_place:ident, $style:expr, $($arg:ident : $ty:ty),*) => {
         /// Filter into a separate destination; returns the written length,
@@ -1313,7 +1292,7 @@ macro_rules! entry_points {
         /// Filter in place: the subject is `buf[..len]`, writes may extend up
         /// to `cap` bytes; returns the filtered length or the required one.
         pub fn $in_place(buf: &mut [u8], len: usize, cap: usize, $($arg: $ty),*) -> Result<usize, FilterError> {
-            debug_assert!(len <= cap && cap <= buf.len());
+            check_inplace_range(buf.len(), len, cap)?;
             let mut p = InplaceEnd::new(buf, len, cap);
             $style(&mut p, $($arg),*)?;
             p.finish()
@@ -1324,71 +1303,26 @@ macro_rules! entry_points {
 entry_points!(filter_plain, filter_plain_inplace, filter_plain_impl, indentation: usize);
 entry_points!(filter_block_literal, filter_block_literal_inplace, filter_block_literal_impl, indentation: usize, chomp: Chomp);
 
-/// Filter into a separate destination; returns the written length, or the
-/// required length when `dst` was too small.
-pub fn filter_squoted(src: &[u8], dst: &mut [u8]) -> Result<usize, FilterError> {
-    let mut p = SrcDst::new(src, dst);
-    filter_squoted_impl(&mut p)?;
-    p.finish()
-}
+entry_points!(filter_squoted, filter_squoted_inplace, filter_squoted_impl,);
 
-/// Filter in place (end-extending; no character is left unfiltered).
-pub fn filter_squoted_inplace(
-    buf: &mut [u8],
-    len: usize,
-    cap: usize,
-) -> Result<usize, FilterError> {
-    debug_assert!(len <= cap && cap <= buf.len());
-    let mut p = InplaceEnd::new(buf, len, cap);
-    filter_squoted_impl(&mut p)?;
-    p.finish()
-}
-
-/// Filter into a separate destination. Double-quoted filtering may grow
-/// anywhere in principle (`\L`, `\P`), but with separate source and
-/// destination that is indistinguishable from end-extension.
+/// Filter into a separate destination.
 pub fn filter_dquoted(src: &[u8], dst: &mut [u8]) -> Result<usize, FilterError> {
     let mut p = SrcDst::new(src, dst);
     filter_dquoted_impl(&mut p)?;
     p.finish()
 }
 
-/// Filter in place with the mid-extending processor: when there is no slack
-/// the required length is reported and the caller retries into the arena
-/// (the parser does exactly that, §6.5 / D16).
+/// Filter in place: the subject is `buf[..len]`, writes may extend up to
+/// `cap` bytes; returns the filtered length or the required one.
 pub fn filter_dquoted_inplace(
     buf: &mut [u8],
     len: usize,
     cap: usize,
 ) -> Result<usize, FilterError> {
-    debug_assert!(len <= cap && cap <= buf.len());
+    check_inplace_range(buf.len(), len, cap)?;
     let mut p = InplaceMid::new(buf, len, cap);
     filter_dquoted_impl(&mut p)?;
     p.finish()
 }
 
-/// Filter into a separate destination.
-pub fn filter_block_folded(
-    src: &[u8],
-    dst: &mut [u8],
-    indentation: usize,
-    chomp: Chomp,
-) -> Result<usize, FilterError> {
-    let mut p = SrcDst::new(src, dst);
-    filter_block_folded_impl(&mut p, indentation, chomp)?;
-    p.finish()
-}
-
-/// Filter in place (end-extending; no character is left unfiltered).
-pub fn filter_block_folded_inplace(
-    buf: &mut [u8],
-    len: usize,
-    cap: usize,
-    indentation: usize,
-    chomp: Chomp,
-) -> Result<usize, FilterError> {
-    debug_assert!(len <= cap && cap <= buf.len());
-    let mut p = InplaceEnd::new(buf, len, cap);
-    filter_block_folded_impl(&mut p, indentation, chomp)?;
-    p.finish()
-}
+entry_points!(filter_block_folded, filter_block_folded_inplace, filter_block_folded_impl, indentation: usize, chomp: Chomp);

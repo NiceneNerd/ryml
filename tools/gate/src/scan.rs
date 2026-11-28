@@ -26,9 +26,9 @@ const SOURCE_BASENAMES: [&str; 3] = ["CMakeLists.txt", "Makefile", "Dockerfile"]
 const DOC_EXTS: [&str; 2] = ["md", "txt"];
 
 /// Path prefixes excluded from scanning: vendored third-party data, build
-/// output, the C++ submodule, and the C++ oracle (its identifiers are
-/// upstream API names, not ours).
-const EXCLUDED: [&str; 8] = [
+/// output, the C++ submodule, and C++ wrappers whose benchmark identifiers are
+/// upstream API names, not ours.
+const EXCLUDED: [&str; 9] = [
     "ext/",
     "fixtures/",
     "benches/corpus/",
@@ -37,6 +37,7 @@ const EXCLUDED: [&str; 8] = [
     "fuzz/corpus/",
     "fuzz/artifacts/",
     "tools/oracle-cpp/",
+    "bm/bm_",
 ];
 
 /// Unicode blocks treated as emoji: miscellaneous symbols and pictographs,
@@ -138,7 +139,11 @@ pub fn scan_text(name: &str, text: &str, is_source: bool) -> Vec<String> {
     let fence = "`".repeat(3);
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
+        // The mandated project warning is the one intentional emoji exception.
         for ch in line.chars() {
+            if line.contains("VIBE-CODED SLOP WARNING") {
+                break;
+            }
             if is_emoji(ch) {
                 out.push(format!("{name}:{n}: emoji U+{:04X}", ch as u32));
                 break;

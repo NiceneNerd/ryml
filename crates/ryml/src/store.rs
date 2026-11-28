@@ -1,11 +1,8 @@
-//! Storage seams: one algorithm, two backends (plan §6.2, decision D5).
+//! Storage seams: one algorithm, two backends.
 //!
-//! The traits are crate-private: the public surface is the growable
-//! [`Tree`](crate::Tree) and the buffer-backed [`FixedTree`](crate::FixedTree),
-//! which share all algorithm code through them. The T1 gate-bearing backend is
-//! the `Vec` pair; the T3 fixed pair is developed alongside it from day one
-//! so that fallible capacity is never retrofitted.
-
+//! Node and arena storage traits shared by the growable (`Vec`-based) and
+/// fixed (caller-provided slice) backends. The algorithms stay the same;
+/// only the storage differs.
 use crate::error::CapacityError;
 use crate::id::NodeId;
 use crate::node::Node;

@@ -1,6 +1,7 @@
 # Rust
 /target
 **/target
+/fixtures/embedded-t3/build-gate/
 
 # CMake (oracle-cpp, C++ baselines)
 /build

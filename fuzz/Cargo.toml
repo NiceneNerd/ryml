@@ -1,0 +1,81 @@
+[package]
+name = "ryml-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Keep this crate independent of the repository's stable workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ryml = { path = "../crates/ryml" }
+
+[[bin]]
+name = "yaml_tree"
+path = "fuzz_targets/yaml_tree.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "json_tree"
+path = "fuzz_targets/json_tree.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "yaml_ints_resize"
+path = "fuzz_targets/yaml_ints_resize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "yaml_ints_noresize"
+path = "fuzz_targets/yaml_ints_noresize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "json_ints_resize"
+path = "fuzz_targets/json_ints_resize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "json_ints_noresize"
+path = "fuzz_targets/json_ints_noresize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_emit_parse"
+path = "fuzz_targets/parse_emit_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "resolve"
+path = "fuzz_targets/resolve.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "scalar_filters_conversions"
+path = "fuzz_targets/scalar_filters_conversions.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tree_mutations"
+path = "fuzz_targets/tree_mutations.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fixed_capacity"
+path = "fuzz_targets/fixed_capacity.rs"
+test = false
+doc = false

@@ -50,3 +50,40 @@ Running `microbench` without arguments retains the original Phase 1
 benchmarks; `microbench parser-loop <file> [iters]` prints per-parse min/median
 for profiling a single corpus, and `microbench parser-bench <file> <inner>` is
 the machine-readable body the checkpoint spawns.
+
+## Phase 6 T3/T1 backend checkpoint
+
+```sh
+cargo run -p microbench --release -- backend-checkpoint
+```
+
+This compares the owning-tree parser (`Tree`, T1) with the fixed-tree parser
+(`FixedTree`, T3) on the same two corpora. Both sides restore pristine input
+outside the timed region and digest the complete tree. T3 is never compared
+with C++: its gate is T3/T1 parity, using the same 1.10 per-case and 1.0526
+two-case-geomean limits.
+
+## Phase 7 parse/emit checkpoint
+
+```sh
+cargo run -p microbench --release -- tree-checkpoint build-oracle/oracle-cpp
+```
+
+This runs the full tree benchmark matrix against the pinned C++ oracle:
+
+| variant | meaning |
+|---|---|
+| `parse-fresh` | fresh tree per parse, source-capacity estimation disabled |
+| `parse-reserve` | fresh tree per parse with parse-time capacity estimation |
+| `parse-reuse` | reusable tree allocation; clear/source restore excluded from timing |
+| `emit-size` | sizing/counting emission into a zero-length buffer |
+| `emit-buffer` | emission into a pre-sized reusable buffer |
+| `emit-fixed` | emission into an exact-sized buffer, state restoration excluded from timing |
+
+Each side runs in fresh child processes, alternates launch order, verifies a
+digest of the tree, source, arena and emitted bytes, and reports the median of
+paired Rust/C++ time ratios. The same per-case and two-case-geomean limits
+apply. `microbench tree-bench <variant> <file> <inner>` is the machine-readable
+body; the corresponding C++ command is `oracle-cpp bench-tree`.
+
+Recorded results belong in `results/`, named with the machine and date.

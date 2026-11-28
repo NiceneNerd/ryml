@@ -1,0 +1,17 @@
+[package]
+name = "ryml-embedded-t3"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[dependencies]
+ryml = { path = "../../crates/ryml", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

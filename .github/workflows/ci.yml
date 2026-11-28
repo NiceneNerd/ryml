@@ -52,6 +52,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: install gate toolchains
+        run: |
+          rustup target add thumbv7em-none-eabihf
+          rustup toolchain install nightly --profile minimal
       - name: configure oracle
         run: cmake -S tools/oracle-cpp -B build-oracle -DCMAKE_BUILD_TYPE=Release
       - name: build oracle
@@ -59,4 +63,4 @@ jobs:
       - name: smoke run
         run: ./build-oracle/oracle-cpp emit benches/corpus/scalar_plain_singleline.yml
       - name: full phase gate (needs the submodule for the pin check)
-        run: cargo run -p gate -- phase-2
+        run: cargo run -p gate --release -- phase-7

@@ -126,7 +126,9 @@ fn srcdst(case: &Case, dst_cap: usize, mode: &str) -> String {
     match r {
         Ok(n) => fmt_ok(mode, &dst[..n]),
         Err(filter::FilterError::Capacity { required }) => fmt_cap(mode, required),
-        Err(filter::FilterError::Syntax { .. }) => fmt_err(mode),
+        Err(filter::FilterError::Syntax { .. } | filter::FilterError::InvalidRange { .. }) => {
+            fmt_err(mode)
+        }
     }
 }
 
@@ -148,7 +150,9 @@ fn inplace(case: &Case, cap: usize, mode: &str) -> String {
     match r {
         Ok(n) => fmt_ok(mode, &buf[..n]),
         Err(filter::FilterError::Capacity { required }) => fmt_cap(mode, required),
-        Err(filter::FilterError::Syntax { .. }) => fmt_err(mode),
+        Err(filter::FilterError::Syntax { .. } | filter::FilterError::InvalidRange { .. }) => {
+            fmt_err(mode)
+        }
     }
 }
 
@@ -255,6 +259,44 @@ fn filter_vs_live_oracle() {
         checked += 1;
     }
     assert!(checked > 1000);
+}
+
+#[test]
+fn inplace_filter_range_errors() {
+    let mut buf = [b'a'; 4];
+    let expected = filter::FilterError::InvalidRange {
+        len: 5,
+        cap: 5,
+        buf_len: 4,
+    };
+    assert_eq!(
+        filter::filter_plain_inplace(&mut buf, 5, 5, 0),
+        Err(expected)
+    );
+    assert_eq!(
+        filter::filter_squoted_inplace(&mut buf, 5, 5),
+        Err(expected)
+    );
+    assert_eq!(
+        filter::filter_dquoted_inplace(&mut buf, 5, 5),
+        Err(expected)
+    );
+    assert_eq!(
+        filter::filter_block_literal_inplace(&mut buf, 5, 5, 0, Chomp::Clip),
+        Err(expected)
+    );
+    assert_eq!(
+        filter::filter_block_folded_inplace(&mut buf, 5, 5, 0, Chomp::Clip),
+        Err(expected)
+    );
+    assert_eq!(
+        filter::filter_plain_inplace(&mut buf, 3, 2, 0),
+        Err(filter::FilterError::InvalidRange {
+            len: 3,
+            cap: 2,
+            buf_len: 4,
+        })
+    );
 }
 
 fn chomp_str(c: Chomp) -> &'static str {

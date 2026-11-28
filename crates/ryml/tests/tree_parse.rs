@@ -152,6 +152,36 @@ fn container_keys_rejected() {
 }
 
 #[test]
+fn tag_directives_survive_parse() {
+    let tree = parse::parse_tree(
+        b"%TAG !m! !my-\n--- !m!light fluorescent\n...\n%TAG !m! !meta-\n--- !m!light green\n",
+    )
+    .unwrap();
+    let directives = tree.tag_directives();
+    assert_eq!(directives.len(), 2);
+    assert_eq!(tree.num_tag_directives(), 2);
+    let docs = children(&tree, tree.root());
+    assert_eq!(docs.len(), 2);
+    for (index, prefix) in ["!my-", "!meta-"].into_iter().enumerate() {
+        let directive = directives[index];
+        assert_eq!(tree.resolve(directive.handle), Some(&b"!m!"[..]));
+        assert_eq!(tree.resolve(directive.prefix), Some(prefix.as_bytes()));
+        assert_eq!(directive.doc_id, docs[index]);
+    }
+}
+
+#[test]
+fn directive_before_first_doc() {
+    let tree =
+        parse::parse_tree(b"%TAG !m! !my-\n--- !m!light green\n--- !light fluorescent\n").unwrap();
+    assert_eq!(tree.tag_directives().len(), 1);
+    let directive = tree.tag_directives()[0];
+    assert_eq!(directive.doc_id, tree.child(tree.root(), 0).unwrap());
+    assert_eq!(tree.resolve(directive.handle), Some(&b"!m!"[..]));
+    assert_eq!(tree.resolve(directive.prefix), Some(&b"!my-"[..]));
+}
+
+#[test]
 fn tag_directive_capacity() {
     let mut src =
         b"%TAG !a! tag:a\n%TAG !b! tag:b\n%TAG !c! tag:c\n%TAG !d! tag:d\n---\nx\n".to_vec();
@@ -254,6 +284,83 @@ fn capacity_estimate_reserves() {
     let cap = tree.node_capacity();
     assert!(cap >= full && cap < 2 * full, "cap {cap}");
     assert_eq!(cap & (cap - 1), 0, "doubling growth keeps a power of two");
+}
+
+#[test]
+fn reuse_replaces_state() {
+    let opts = ParserOptions::new().locations(true);
+    let mut tree = parse::parse_tree_with(
+        b"{long_key: [\"filtered\\nvalue\", &a !!str x], other: {a: b}}\n",
+        opts,
+    )
+    .unwrap();
+    let node_cap = tree.node_capacity();
+    let arena_cap = tree.arena_capacity();
+    assert!(tree.has_locations());
+    tree = parse::parse_reusing_with(tree, b"new: short\n", opts).unwrap();
+    assert_eq!(tree.size(), 2);
+    assert!(tree.node_capacity() >= node_cap);
+    assert!(tree.arena_capacity() >= arena_cap);
+    assert_eq!(tree.source(), Some(&b"new: short\n"[..]));
+    assert!(tree.arena().is_empty());
+    assert_eq!(tree.find_child(tree.root(), b"long_key"), None);
+    let new = tree.find_child(tree.root(), b"new").unwrap();
+    assert_eq!(new, NodeId::new(1));
+    assert_eq!(tree.val(new), Some(&b"short"[..]));
+    assert!(tree.has_locations());
+
+    let json = parse::parse_json_reusing(tree, br#"{"json":[true,null]}"#).unwrap();
+    let member = json.find_child(json.root(), b"json").unwrap();
+    assert_eq!(json.num_children(member), 2);
+    assert_eq!(json.source(), Some(&br#"{"json":[true,null]}"#[..]));
+    assert!(!json.has_locations());
+}
+
+#[test]
+fn reuse_matches_fresh_corpus() {
+    let manifest = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/parse-cases/manifest.txt"),
+    )
+    .unwrap();
+    let mut reused = Tree::new().unwrap();
+    let mut trees = 0;
+    for line in manifest.lines().filter(|line| !line.is_empty()) {
+        let (_, encoded) = line.split_once(' ').unwrap();
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => panic!("invalid corpus hex"),
+        };
+        let yaml: Vec<u8> = encoded
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
+            .collect();
+        let Ok(fresh) = parse::parse_tree(&yaml) else {
+            continue;
+        };
+        reused = parse::parse_reusing(reused, &yaml).unwrap();
+        trees += 1;
+        assert_eq!(reused.size(), fresh.size());
+        assert_eq!(reused.source(), fresh.source());
+        assert_eq!(reused.arena(), fresh.arena());
+        for index in 0..fresh.size() {
+            let id = NodeId::new(index);
+            let actual = reused.node(id);
+            let expected = fresh.node(id);
+            assert_eq!(actual.ty(), expected.ty());
+            assert_eq!(actual.key(), expected.key());
+            assert_eq!(actual.val(), expected.val());
+            assert_eq!(actual.parent(), expected.parent());
+            assert_eq!(actual.first_child(), expected.first_child());
+            assert_eq!(actual.last_child(), expected.last_child());
+            assert_eq!(actual.next_sibling(), expected.next_sibling());
+            assert_eq!(actual.prev_sibling(), expected.prev_sibling());
+        }
+    }
+    assert_eq!(trees, 530);
 }
 
 #[test]

@@ -1,30 +1,24 @@
-//! Event sinks: the Rust analog of ryml's event handlers
-//! (`event_handler_stack.hpp`, `event_handler_ints.hpp`).
+//! Event sinks: what the parser drives to build a tree or record events.
 //!
-//! The engine drives a sink through [`EventSink`]; the sink owns the parser
-//! state stack, the arena and the destination-specific bookkeeping. Scalars
-//! are passed as [`Span`] (`origin` + offset + length), which subsumes the
-//! C++ `csubstr` + pointer-containment checks: `Origin::Source` means the
-//! string lives in the source buffer, `Origin::Arena` means it was copied to
-//! the arena (the [`Evt::AREN`] flag in the integer-event encoding).
-//!
-//! Release-mode parity: C++ asserts are compiled out in the oracle build and
-//! are documented here as comments.
-//!
-//! Each [`EventSink`] method maps 1:1 to the same-named C++ event-handler
-//! method (`event_handler_tree.hpp`, `event_handler_ints.hpp`); the C++ source
-//! is the authoritative reference for per-method semantics, and the
-//! module-level prose above explains the encoding.
-#![allow(missing_docs)]
+//! The engine calls sink methods for every parsing event: begin/end documents,
+//! maps, sequences, scalars, anchors, tags. The sink owns the parser state
+//! stack, the arena and destination-specific bookkeeping.
 
+use crate::Origin;
+#[cfg(feature = "alloc")]
+use crate::Tree;
+use crate::buf::{Buf, FixedBuf};
 use crate::evt::{Evt, prevstep};
-use crate::parse::engine::{ParseError, ParserOptions};
-use crate::parse::state::{Flags, NPOS, State};
-use crate::{CapacityError, NodeId, NodeType, Origin, Span, Tree};
+use crate::parse::engine::ParseError;
+#[cfg(feature = "alloc")]
+use crate::parse::engine::ParserOptions;
+use crate::parse::state::{Flags, State};
+use crate::{CapacityError, FixedTree, NodeId, NodeType, Span};
+#[cfg(feature = "alloc")]
 use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-#[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]
 struct TagDirective {
     handle: Span,
@@ -32,7 +26,6 @@ struct TagDirective {
     doc: u32,
 }
 
-#[cfg(feature = "alloc")]
 impl Default for TagDirective {
     fn default() -> Self {
         TagDirective {
@@ -43,35 +36,115 @@ impl Default for TagDirective {
     }
 }
 
-#[cfg(feature = "alloc")]
+/// Storage entry for a tag and its per-document resolution.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-struct TagCacheEntry {
+pub struct TagCacheEntry {
     tag: Span,
     resolved: Span,
     doc: u32,
 }
 
+impl Default for TagCacheEntry {
+    fn default() -> Self {
+        TagCacheEntry {
+            tag: Span::source(0, 0),
+            resolved: Span::source(0, 0),
+            doc: 0,
+        }
+    }
+}
+
 /// Per-parse tag directives and resolved-tag cache (`TagDirectives` and
 /// `TagCache` in C++). Directive storage is global and capped at four entries;
 /// the document id on each entry provides the per-document lookup scope.
-#[cfg(feature = "alloc")]
 #[derive(Default)]
-struct TagState {
+struct TagState<C> {
     directives: [TagDirective; 4],
     num_directives: usize,
-    cache: Vec<TagCacheEntry>,
+    cache: C,
     curr_doc: u32,
 }
 
-#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+enum TagPrefix {
+    Static(&'static [u8]),
+    Source(Span),
+}
+
+#[derive(Clone, Copy)]
 enum TagResolution {
     Existing(Span),
     Source(Span),
-    Owned(Vec<u8>),
+    Owned {
+        prefix: TagPrefix,
+        rest: Span,
+        brackets: bool,
+    },
 }
 
-#[cfg(feature = "alloc")]
-impl TagState {
+impl TagResolution {
+    fn owned_len(self, src: &[u8]) -> usize {
+        let TagResolution::Owned {
+            prefix,
+            rest,
+            brackets,
+        } = self
+        else {
+            return 0;
+        };
+        let prefix = match prefix {
+            TagPrefix::Static(bytes) => bytes,
+            TagPrefix::Source(span) => span_bytes(span, src),
+        };
+        let rest = span_bytes(rest, src);
+        let escaped = rest.iter().filter(|&&byte| byte == b'%').count();
+        prefix.len() + rest.len() - 2 * escaped + if brackets { 2 } else { 0 }
+    }
+
+    fn write_owned(self, src: &[u8], out: &mut [u8]) {
+        let TagResolution::Owned {
+            prefix,
+            rest,
+            brackets,
+        } = self
+        else {
+            return;
+        };
+        let prefix = match prefix {
+            TagPrefix::Static(bytes) => bytes,
+            TagPrefix::Source(span) => span_bytes(span, src),
+        };
+        let mut pos = 0;
+        if brackets {
+            out[pos] = b'<';
+            pos += 1;
+        }
+        out[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        let rest = span_bytes(rest, src);
+        let mut idx = 0;
+        while idx < rest.len() {
+            if rest[idx] == b'%' {
+                let hi = hex_value(rest[idx + 1]);
+                let lo = hex_value(rest[idx + 2]);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out[pos] = (hi << 4) | lo;
+                }
+                idx += 3;
+            } else {
+                out[pos] = rest[idx];
+                idx += 1;
+            }
+            pos += 1;
+        }
+        if brackets {
+            out[pos] = b'>';
+        }
+    }
+}
+
+impl<C: core::ops::Deref<Target = [TagCacheEntry]>> TagState<C> {
     fn add_directive(&mut self, handle: Span, prefix: Span) -> bool {
         if self.num_directives == self.directives.len() {
             return false;
@@ -129,6 +202,7 @@ impl TagState {
                 return Err(ParseError {
                     pos,
                     msg: "malformed tag",
+                    capacity: None,
                 });
             }
             return Ok((TagResolution::Source(tag), true));
@@ -138,6 +212,7 @@ impl TagState {
                 return Err(ParseError {
                     pos,
                     msg: "malformed tag",
+                    capacity: None,
                 });
             }
             return Ok((
@@ -147,30 +222,34 @@ impl TagState {
         }
         if bytes.starts_with(b"!!") {
             if let Some(long) = standard_tag_long(&bytes[2..]) {
-                return Ok((TagResolution::Owned(long.to_vec()), true));
+                return Ok((
+                    TagResolution::Owned {
+                        prefix: TagPrefix::Static(long),
+                        rest: Span::source(0, 0),
+                        brackets: false,
+                    },
+                    true,
+                ));
             }
         }
 
-        let (handle_len, prefix): (usize, &[u8]) = if let Some(directive) = self.lookup(bytes, src)
-        {
+        let (handle_len, prefix) = if let Some(directive) = self.lookup(bytes, src) {
             (
                 span_bytes(directive.handle, src).len(),
-                span_bytes(directive.prefix, src),
+                TagPrefix::Source(directive.prefix),
             )
         } else if bytes.starts_with(b"!!") {
-            (2, b"tag:yaml.org,2002:")
+            (2, TagPrefix::Static(b"tag:yaml.org,2002:"))
         } else if is_custom_tag(bytes) {
             return Err(ParseError {
                 pos,
                 msg: "tag without matching directive",
+                capacity: None,
             });
         } else {
-            (1, b"!")
+            (1, TagPrefix::Static(b"!"))
         };
         let rest = &bytes[handle_len..];
-        let mut resolved = Vec::with_capacity(prefix.len() + rest.len() + 2);
-        resolved.push(b'<');
-        resolved.extend_from_slice(prefix);
         let mut pos_in_tag = 0;
         while pos_in_tag < rest.len() {
             let c = rest[pos_in_tag];
@@ -178,6 +257,7 @@ impl TagState {
                 return Err(ParseError {
                     pos,
                     msg: "invalid tag",
+                    capacity: None,
                 });
             }
             if c == b'%' {
@@ -185,6 +265,7 @@ impl TagState {
                     return Err(ParseError {
                         pos,
                         msg: "invalid tag",
+                        capacity: None,
                     });
                 }
                 let hi = hex_value(rest[pos_in_tag + 1]);
@@ -195,6 +276,7 @@ impl TagState {
                         return Err(ParseError {
                             pos,
                             msg: "invalid tag",
+                            capacity: None,
                         });
                     }
                 };
@@ -202,36 +284,49 @@ impl TagState {
                     return Err(ParseError {
                         pos,
                         msg: "invalid tag",
+                        capacity: None,
                     });
                 }
-                resolved.push(value);
                 pos_in_tag += 3;
             } else {
-                resolved.push(c);
                 pos_in_tag += 1;
             }
         }
-        resolved.push(b'>');
-        Ok((TagResolution::Owned(resolved), true))
+        let rest = Span::new(
+            tag.origin(),
+            tag.start() + handle_len as u32,
+            tag.len() - handle_len as u32,
+        );
+        Ok((
+            TagResolution::Owned {
+                prefix,
+                rest,
+                brackets: true,
+            },
+            true,
+        ))
     }
 
-    fn cache(&mut self, tag: Span, resolved: Span) {
-        self.cache.push(TagCacheEntry {
-            tag,
-            resolved,
-            doc: self.curr_doc,
-        });
+    fn cache(&mut self, tag: Span, resolved: Span) -> Result<(), CapacityError>
+    where
+        C: Buf<TagCacheEntry>,
+    {
+        self.cache
+            .push(TagCacheEntry {
+                tag,
+                resolved,
+                doc: self.curr_doc,
+            })
+            .map_err(|err| err.for_resource(crate::Resource::TagCache))
     }
 }
 
-#[cfg(feature = "alloc")]
 fn span_bytes(span: Span, src: &[u8]) -> &[u8] {
     // Parser-created source spans are validated by the scanners and u32 source
     // size check. Keeping resolution centralized preserves that invariant.
     &src[span.start() as usize..span.start() as usize + span.len() as usize]
 }
 
-#[cfg(feature = "alloc")]
 fn is_custom_tag(tag: &[u8]) -> bool {
     tag.len() > 2
         && tag[0] == b'!'
@@ -242,7 +337,6 @@ fn is_custom_tag(tag: &[u8]) -> bool {
             .is_some_and(|p| p > 0)
 }
 
-#[cfg(feature = "alloc")]
 fn standard_tag_long(tag: &[u8]) -> Option<&'static [u8]> {
     let long: &'static [u8] = match tag {
         b"map" => b"<tag:yaml.org,2002:map>",
@@ -265,7 +359,6 @@ fn standard_tag_long(tag: &[u8]) -> Option<&'static [u8]> {
     Some(long)
 }
 
-#[cfg(feature = "alloc")]
 fn is_valid_tag_char(c: u8) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -291,7 +384,6 @@ fn is_valid_tag_char(c: u8) -> bool {
         )
 }
 
-#[cfg(feature = "alloc")]
 fn hex_value(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
@@ -301,13 +393,40 @@ fn hex_value(c: u8) -> Option<u8> {
     }
 }
 
+/// Parser-state storage used by growable and fixed-capacity sinks.
+pub trait StateStack: core::ops::Deref<Target = [State]> + core::ops::DerefMut {
+    /// Push a parser state, or report that the stack is full.
+    fn push(&mut self, state: State) -> Result<(), CapacityError>;
+    /// Pop and return the top parser state, if any.
+    fn pop(&mut self) -> Option<State>;
+    /// Remove all parser states.
+    fn clear(&mut self);
+}
+
+impl<B: Buf<State>> StateStack for B {
+    fn push(&mut self, state: State) -> Result<(), CapacityError> {
+        Buf::push(self, state).map_err(|err| err.for_resource(crate::Resource::ParserStack))
+    }
+
+    fn pop(&mut self) -> Option<State> {
+        Buf::pop(self)
+    }
+
+    fn clear(&mut self) {
+        Buf::clear(self);
+    }
+}
+
 /// The event surface the parser drives (port of the `EventHandlerTree` /
 /// `EventHandlerInts` method set that the engine calls).
 pub trait EventSink {
+    /// Storage for the parser state stack.
+    type Stack: StateStack;
+
     /// The parser state stack.
     fn stack(&self) -> &[State];
     /// The parser state stack, mutable.
-    fn stack_mut(&mut self) -> &mut Vec<State>;
+    fn stack_mut(&mut self) -> &mut Self::Stack;
 
     /// Bump-allocate `len` bytes in the arena, returning an `Origin::Arena`
     /// span. Fixed sinks report [`CapacityError`] when the arena is full.
@@ -317,61 +436,106 @@ pub trait EventSink {
     /// The arena, mutable (the engine writes filtered scalars here).
     fn arena_mut(&mut self) -> &mut [u8];
 
-    /// Push a state level (port of `_stack_push` + handler `_push`).
+    /// Push a state level.
     fn push_state(&mut self) -> Result<(), ParseError>;
-    /// Pop a state level (port of `_stack_pop` + handler `_pop`).
+    /// Pop a state level.
     fn pop_state(&mut self);
 
+    /// Called before parsing by `Parser::parse()` and `Parser::parse_json()`.
     fn start_parse(&mut self);
+    /// Called only when parsing succeeds.
     fn finish_parse(&mut self);
+    /// Called exactly once on every error after parsing has started.
     fn cancel_parse(&mut self);
 
+    /// Begin a stream.
     fn begin_stream(&mut self);
+    /// End the current stream.
     fn end_stream(&mut self);
+    /// Begin an implicit document.
     fn begin_doc(&mut self) -> Result<(), ParseError>;
+    /// End an implicit document.
     fn end_doc(&mut self);
+    /// Begin an explicitly delimited document.
     fn begin_doc_expl(&mut self) -> Result<(), ParseError>;
+    /// End an explicitly delimited document.
     fn end_doc_expl(&mut self);
 
+    /// Begin a flow-style map in key position.
     fn begin_map_key_flow(&mut self) -> Result<(), ParseError>;
+    /// Begin a block-style map in key position.
     fn begin_map_key_block(&mut self) -> Result<(), ParseError>;
+    /// Begin a flow-style map in value position.
     fn begin_map_val_flow(&mut self) -> Result<(), ParseError>;
+    /// Begin a block-style map in value position.
     fn begin_map_val_block(&mut self) -> Result<(), ParseError>;
+    /// End a block-style map.
     fn end_map_block(&mut self);
+    /// End a flow-style map and apply its single- or multi-line style.
     fn end_map_flow(&mut self, multiline: bool, multiline_style: NodeType);
 
+    /// Begin a flow-style sequence in key position.
     fn begin_seq_key_flow(&mut self) -> Result<(), ParseError>;
+    /// Begin a block-style sequence in key position.
     fn begin_seq_key_block(&mut self) -> Result<(), ParseError>;
+    /// Begin a flow-style sequence in value position.
     fn begin_seq_val_flow(&mut self) -> Result<(), ParseError>;
+    /// Begin a block-style sequence in value position.
     fn begin_seq_val_block(&mut self) -> Result<(), ParseError>;
+    /// End a block-style sequence.
     fn end_seq_block(&mut self);
+    /// End a flow-style sequence and apply its single- or multi-line style.
     fn end_seq_flow(&mut self, multiline: bool, multiline_style: NodeType);
 
+    /// Advance to the next sibling in the current container.
     fn add_sibling(&mut self) -> Result<(), ParseError>;
+    /// Turn the preceding value into the key of a new flow-style map.
     fn graft_map_key_flow(&mut self) -> Result<(), ParseError>;
+    /// Turn the preceding value into the key of a new block-style map.
     fn graft_map_key_block(&mut self) -> Result<(), ParseError>;
 
+    /// Set an empty plain scalar as the current key.
     fn set_key_empty(&mut self);
+    /// Set an empty plain scalar as the current value.
     fn set_val_empty(&mut self);
+    /// Set a plain scalar as the current key.
     fn set_key_scalar_plain(&mut self, s: Span);
+    /// Set a plain scalar as the current value.
     fn set_val_scalar_plain(&mut self, s: Span);
+    /// Set a double-quoted scalar as the current key.
     fn set_key_scalar_dquoted(&mut self, s: Span);
+    /// Set a double-quoted scalar as the current value.
     fn set_val_scalar_dquoted(&mut self, s: Span);
+    /// Set a single-quoted scalar as the current key.
     fn set_key_scalar_squoted(&mut self, s: Span);
+    /// Set a single-quoted scalar as the current value.
     fn set_val_scalar_squoted(&mut self, s: Span);
+    /// Set a literal block scalar as the current key.
     fn set_key_scalar_literal(&mut self, s: Span);
+    /// Set a literal block scalar as the current value.
     fn set_val_scalar_literal(&mut self, s: Span);
+    /// Set a folded block scalar as the current key.
     fn set_key_scalar_folded(&mut self, s: Span);
+    /// Set a folded block scalar as the current value.
     fn set_val_scalar_folded(&mut self, s: Span);
+    /// Mark the current key scalar as unfiltered.
     fn mark_key_scalar_unfiltered(&mut self);
+    /// Mark the current value scalar as unfiltered.
     fn mark_val_scalar_unfiltered(&mut self);
 
+    /// Set the anchor on the current key.
     fn set_key_anchor(&mut self, s: Span);
+    /// Set the anchor on the current value.
     fn set_val_anchor(&mut self, s: Span);
+    /// Set an alias as the current key.
     fn set_key_ref(&mut self, s: Span);
+    /// Set an alias as the current value.
     fn set_val_ref(&mut self, s: Span);
+    /// Set the tag on the current key.
     fn set_key_tag(&mut self, s: Span);
+    /// Set the tag on the current value.
     fn set_val_tag(&mut self, s: Span);
+    /// Record a `%YAML` directive.
     fn add_directive_yaml(&mut self, version: Span);
     /// Add a `%TAG` directive. Returns `false` when the directive table is
     /// full (`RYML_MAX_TAG_DIRECTIVES`), which is a parse error.
@@ -379,7 +543,6 @@ pub trait EventSink {
     /// Resolve `tag` against the current document's directives, caching the
     /// result (`ParseEngine::_resolve_tag`). The error position is the
     /// parser's position after scanning the tag.
-    #[cfg(feature = "alloc")]
     fn resolve_tag(
         &mut self,
         tag: Span,
@@ -417,28 +580,28 @@ fn pop_on_end_doc(stack: &[State]) -> bool {
 }
 
 /// `_stack_reset_root`.
-fn stack_reset_root(stack: &mut Vec<State>) {
+fn stack_reset_root<S: StateStack>(stack: &mut S) -> Result<(), CapacityError> {
     stack.clear();
-    stack.push(State::default());
+    stack.push(State::default())
 }
 
 /// `_stack_push` (with the handler's `_push` extension applied by callers).
 ///
 /// C++ uses `push_top()`, which copies the current top state before resetting
 /// the fields that must not be inherited.
-fn stack_push(stack: &mut Vec<State>) {
+fn stack_push<S: StateStack>(stack: &mut S) -> Result<(), CapacityError> {
     let top = stack.len() - 1;
-    let mut pushed = stack[top].clone();
+    let mut pushed = stack[top];
     pushed.reset_after_push();
-    stack.push(pushed);
+    stack.push(pushed)
 }
 
 /// `_stack_pop`.
-fn stack_pop(stack: &mut Vec<State>) {
+fn stack_pop<S: StateStack>(stack: &mut S) {
     // C++ asserts parent non-null and size > 1.
     let top = stack.len() - 1;
     let parent = top - 1;
-    let popped = stack[top].clone();
+    let popped = stack[top];
     stack[parent].reset_before_pop(&popped);
     stack.pop();
 }
@@ -448,28 +611,95 @@ fn stack_pop(stack: &mut Vec<State>) {
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventDump {
+    /// Flat integer-event encoding, including string offset and length slots.
     pub evts: Vec<i32>,
+    /// Source bytes, including any in-place scalar filtering.
     pub src: Vec<u8>,
+    /// Arena bytes referenced by arena-origin spans.
     pub arena: Vec<u8>,
 }
 
-/// Records the integer-event encoding of a parse (port of
-/// `extra::ievt::EventHandlerInts<true>`, the resizing variant used by the
-/// C++ oracle).
-///
-/// Representation: `evts` always holds `m_evt.len + 1` slots; the trailing
-/// slot is the scratch slot that C++ keeps at `ptr[m_evt.len]` (zero after a
-/// flag-only event, `PEX2` after a string event), and sends OR their flags
-/// into it.
+/// Backing storage for integer events.
+#[doc(hidden)]
+pub trait EventStore: core::ops::Deref<Target = [i32]> + core::ops::DerefMut {
+    /// Return the number of physically available event slots.
+    fn capacity(&self) -> usize;
+    /// Ensure physical storage for at least `len` event slots when growable.
+    fn ensure(&mut self, len: usize);
+}
+
 #[cfg(feature = "alloc")]
-pub struct IntsHandler {
-    stack: Vec<State>,
-    evts: Vec<i32>,
-    arena: Vec<u8>,
+impl EventStore for Vec<i32> {
+    fn capacity(&self) -> usize {
+        self.len()
+    }
+
+    fn ensure(&mut self, len: usize) {
+        if self.len() < len {
+            self.resize(len, 0);
+        }
+    }
+}
+
+impl EventStore for &mut [i32] {
+    fn capacity(&self) -> usize {
+        self.len()
+    }
+
+    fn ensure(&mut self, _len: usize) {}
+}
+
+/// Backing storage for arena bytes.
+#[doc(hidden)]
+pub trait ArenaStore: core::ops::Deref<Target = [u8]> + core::ops::DerefMut {
+    /// Return the number of physically available arena bytes.
+    fn capacity(&self) -> usize;
+    /// Ensure physical storage for at least `len` arena bytes when growable.
+    fn ensure(&mut self, len: usize);
+}
+
+#[cfg(feature = "alloc")]
+impl ArenaStore for Vec<u8> {
+    fn capacity(&self) -> usize {
+        self.len()
+    }
+
+    fn ensure(&mut self, len: usize) {
+        if self.len() < len {
+            let next = core::cmp::max(len, 2 * self.len());
+            self.resize(core::cmp::max(next, 256), 0);
+        }
+    }
+}
+
+impl ArenaStore for &mut [u8] {
+    fn capacity(&self) -> usize {
+        self.len()
+    }
+
+    fn ensure(&mut self, _len: usize) {}
+}
+
+/// Shared resizing and fixed integer-event handler. Logical event and arena
+/// lengths are independent of physical capacity, matching C++ no-resize sizing
+/// passes. An undersized successful parse is useful only for its required sizes.
+pub struct IntsSink<E, A, S, C> {
+    stack: S,
+    evts: E,
+    arena: A,
+    evt_len: usize,
     arena_pos: usize,
     evt_prev: i32,
-    tags: TagState,
+    tags: TagState<C>,
 }
+
+/// Growable integer-event recorder.
+#[cfg(feature = "alloc")]
+pub type IntsHandler = IntsSink<Vec<i32>, Vec<u8>, Vec<State>, Vec<TagCacheEntry>>;
+
+/// Allocation-free integer-event recorder over caller-provided buffers.
+pub type FixedIntsHandler<'e, 'a, 's> =
+    IntsSink<&'e mut [i32], &'a mut [u8], FixedBuf<'s, State>, FixedBuf<'s, TagCacheEntry>>;
 
 #[cfg(feature = "alloc")]
 impl Default for IntsHandler {
@@ -480,9 +710,9 @@ impl Default for IntsHandler {
 
 #[cfg(feature = "alloc")]
 impl IntsHandler {
+    /// Create an empty growable integer-event recorder.
     pub fn new() -> Self {
-        let mut stack = Vec::new();
-        stack_reset_root(&mut stack);
+        let mut stack = vec![State::default()];
         stack[0].flags = Flags::RUNK | Flags::RTOP;
         stack[0].evt_type = NodeType::NOTYPE;
         stack[0].evt_id = 0;
@@ -490,30 +720,80 @@ impl IntsHandler {
             stack,
             evts: vec![0],
             arena: Vec::new(),
+            evt_len: 0,
             arena_pos: 0,
             evt_prev: 0,
             tags: TagState::default(),
         }
     }
 
-    /// The flat event array (without the internal scratch slot).
-    pub fn evts(&self) -> &[i32] {
-        let len = self.evts.len() - 1;
-        &self.evts[..len]
-    }
-
-    /// The used arena bytes.
-    pub fn arena(&self) -> &[u8] {
-        &self.arena[..self.arena_pos]
-    }
-
     /// Finish the parse and take the recording.
     pub fn into_dump(self, src: Vec<u8>) -> EventDump {
         EventDump {
-            evts: self.evts[..self.evts.len() - 1].to_vec(),
+            evts: self.evts[..self.evt_len].to_vec(),
             src,
             arena: self.arena[..self.arena_pos].to_vec(),
         }
+    }
+}
+
+impl<'e, 'a, 's> FixedIntsHandler<'e, 'a, 's> {
+    /// Borrow event, arena, parser-state and resolved-tag storage. Only parser
+    /// stack and tag-cache exhaustion are immediate errors; event and arena
+    /// requirements continue accumulating after their buffers fill.
+    pub fn new(
+        evts: &'e mut [i32],
+        arena: &'a mut [u8],
+        states: &'s mut [State],
+        tags: &'s mut [TagCacheEntry],
+    ) -> Result<Self, CapacityError> {
+        let mut stack = FixedBuf::new(states);
+        stack_reset_root(&mut stack)?;
+        stack[0].flags = Flags::RUNK | Flags::RTOP;
+        stack[0].evt_type = NodeType::NOTYPE;
+        stack[0].evt_id = 0;
+        Ok(IntsSink {
+            stack,
+            evts,
+            arena,
+            evt_len: 0,
+            arena_pos: 0,
+            evt_prev: 0,
+            tags: TagState {
+                directives: [TagDirective::default(); 4],
+                num_directives: 0,
+                cache: FixedBuf::new(tags),
+                curr_doc: 0,
+            },
+        })
+    }
+}
+
+impl<E: EventStore, A: ArenaStore, S: StateStack, C> IntsSink<E, A, S, C> {
+    /// Physically recorded event prefix. It is a complete recording only when
+    /// [`fits_buffers`](Self::fits_buffers) is true.
+    pub fn evts(&self) -> &[i32] {
+        &self.evts[..core::cmp::min(self.evt_len, self.evts.capacity())]
+    }
+
+    /// Physically recorded arena prefix, clamped to the supplied capacity.
+    pub fn arena(&self) -> &[u8] {
+        &self.arena[..core::cmp::min(self.arena_pos, self.arena.capacity())]
+    }
+
+    /// Number of event slots required by the parse, excluding scratch.
+    pub fn required_size_events(&self) -> usize {
+        self.evt_len
+    }
+
+    /// Number of arena bytes required by the parse.
+    pub fn required_size_arena(&self) -> usize {
+        self.arena_pos
+    }
+
+    /// Whether both physical buffers hold the complete recording.
+    pub fn fits_buffers(&self) -> bool {
+        self.evt_len <= self.evts.capacity() && self.arena_pos <= self.arena.capacity()
     }
 
     #[inline(always)]
@@ -536,20 +816,13 @@ impl IntsHandler {
         }
     }
 
-    /// `_grow_arena`: `next = max(2*len, len+more, 256)`.
-    fn grow_arena(&mut self, more: usize) {
-        let next = core::cmp::max(self.arena.len() + more, 2 * self.arena.len());
-        let next = core::cmp::max(next, 256);
-        self.arena.resize(next, 0);
-    }
-
-    /// `alloc_arena`, resizing variant: always succeeds.
+    /// Allocate a logical arena span. Fixed storage may return an unbacked
+    /// span during a sizing pass; all writes are guarded by physical ranges.
     fn alloc_arena_impl(&mut self, len: usize) -> Span {
-        if len > self.arena.len().saturating_sub(self.arena_pos) {
-            self.grow_arena(len);
-        }
+        let end = self.arena_pos.saturating_add(len);
+        self.arena.ensure(end);
         let span = Span::arena(self.arena_pos as u32, len as u32);
-        self.arena_pos += len;
+        self.arena_pos = end;
         span
     }
 
@@ -578,34 +851,50 @@ impl IntsHandler {
     /// `_send_flag_only_`: OR flags into the scratch slot, then advance and
     /// zero the next scratch slot.
     fn send_flag_only(&mut self, flags: Evt) {
-        let len = self.evts.len() - 1;
-        self.evts[len] |= flags.0;
+        let len = self.evt_len;
+        self.evts.ensure(len.saturating_add(1));
+        if let Some(slot) = self.evts.get_mut(len) {
+            *slot |= flags.0;
+        }
         self.curr().evt_id = len as i32;
         self.evt_prev = len as i32;
-        self.evts.push(0);
+        self.evt_len = len.saturating_add(1);
+        self.evts.ensure(self.evt_len.saturating_add(1));
+        if let Some(slot) = self.evts.get_mut(self.evt_len) {
+            *slot = 0;
+        }
     }
 
     /// `_send_str_`: OR flags into the scratch slot, append the string's
     /// offset/length slots and a `PEX2` scratch marker, then advance by 3.
     fn send_str(&mut self, s: Span, flags: Evt) {
-        let len = self.evts.len() - 1;
-        self.evts[len] |= flags.0;
-        // _add_scalar_:
-        if s.origin() == Origin::Arena {
-            self.evts[len] |= Evt::AREN.0;
+        let len = self.evt_len;
+        self.evts.ensure(len.saturating_add(4));
+        if len
+            .checked_add(3)
+            .is_some_and(|end| end < self.evts.capacity())
+        {
+            let mut bits = flags;
+            if s.origin() == Origin::Arena {
+                bits = Evt(bits.0 | Evt::AREN.0);
+            }
+            self.evts[len] |= bits.0;
+            self.evts[len + 1] = s.start() as i32;
+            self.evts[len + 2] = s.len() as i32;
+            self.evts[len + 3] = Evt::PEX2.0;
         }
-        self.evts.push(s.start() as i32);
-        self.evts.push(s.len() as i32);
-        self.evts.push(Evt::PEX2.0);
         self.curr().evt_id = len as i32;
         self.evt_prev = len as i32;
+        self.evt_len = len.saturating_add(3);
     }
 
     /// `_mark_scalar_unfiltered`: OR `UNFL` into the scratch slot, so it
     /// lands on the next event (the scalar the engine sends right after).
     fn mark_unfiltered(&mut self) {
-        let len = self.evts.len() - 1;
-        self.evts[len] |= Evt::UNFL.0;
+        self.evts.ensure(self.evt_len.saturating_add(1));
+        if let Some(slot) = self.evts.get_mut(self.evt_len) {
+            *slot |= Evt::UNFL.0;
+        }
     }
 
     /// `_get_latest_empty_scalar`: `m_src.first(0)`.
@@ -663,47 +952,50 @@ impl IntsHandler {
     }
 
     /// `graft_as_map_key_` (outer).
-    fn graft_as_map_key(&mut self, sty: Evt, stack_bits: NodeType) {
-        // C++ asserts m_evt.len > 2 and m_evt_prev > 0.
+    fn graft_as_map_key(&mut self, sty: Evt, stack_bits: NodeType) -> Result<(), ParseError> {
+        // A fixed sizing pass skips the complete mutation unless every shifted
+        // event and the trailing scratch slot are physically present.
+        self.evts.ensure(self.evt_len.saturating_add(2));
         let mut pos = self.evt_prev;
-        if Evt(self.evts[pos as usize]).has_any(Evt::WSTR) {
-            pos = self.graft_scalar(sty);
-        } else {
-            pos = self.graft_container(sty);
+        if self.evt_len.saturating_add(1) < self.evts.capacity() {
+            if Evt(self.evts[pos as usize]).has_any(Evt::WSTR) {
+                pos = self.graft_scalar(sty);
+            } else {
+                pos = self.graft_container(sty);
+            }
         }
-        // The inner graft made room for the shift, which also supplies the
-        // scratch slot for the incremented logical event length. C++ only
-        // increments m_evt.len here, once.
-        let len = self.evts.len() - 2;
-        self.curr().evt_id = len as i32 - 2;
+        self.curr().evt_id = self.evt_len as i32 - 2;
         self.evt_prev += 1;
+        self.evt_len = self.evt_len.saturating_add(1);
         self.enable(stack_bits);
-        self.push_state_impl();
+        self.push_state_impl()?;
         let parent = self.stack.len() - 2;
         self.stack[parent].evt_id = pos;
+        Ok(())
     }
 
-    fn push_state_impl(&mut self) {
-        stack_push(&mut self.stack);
+    fn push_state_impl(&mut self) -> Result<(), ParseError> {
+        let pos = self.stack[self.stack.len() - 1].pos;
+        stack_push(&mut self.stack).map_err(|err| ParseError {
+            pos,
+            msg: "could not grow parser stack",
+            capacity: Some(err),
+        })?;
         self.curr().evt_type = NodeType::NOTYPE;
+        Ok(())
     }
 
     /// `graft_as_map_key_sclr_`: insert the BMAP event before the previous
     /// scalar event, and turn the scalar into its key.
     fn graft_scalar(&mut self, sty: Evt) -> i32 {
         let pos = self.extend_left_to_annotations(self.evt_prev);
-        // make room for the shift (C++ grows when len+1 >= cap)
-        self.evts.push(0);
         let mut i = pos;
         while i <= self.evt_prev {
             self.evts[i as usize] |= Evt::KEY.0;
             self.evts[i as usize] &= !Evt::VAL.0;
             i = self.next(i);
         }
-        // The helper's push supplies the destination slot for the shift, while
-        // the logical event length is still the pre-push value.
-        let len = self.evts.len() - 2;
-        let num_move = len as i32 + 1 - pos;
+        let num_move = self.evt_len as i32 + 1 - pos;
         let from = pos as usize;
         let to = from + 1;
         let count = num_move as usize;
@@ -723,10 +1015,7 @@ impl IntsHandler {
     fn graft_container(&mut self, sty: Evt) -> i32 {
         // C++ asserts the prev event is an end container event.
         let pos = self.find_matching_open(self.evt_prev);
-        // make room for the shift; the logical event length is unchanged
-        self.evts.push(0);
-        let len = self.evts.len() - 2;
-        let num_move = len as i32 + 1 - pos;
+        let num_move = self.evt_len as i32 + 1 - pos;
         let from = pos as usize;
         self.evts
             .copy_within(from..from + num_move as usize, from + 1);
@@ -745,27 +1034,29 @@ impl IntsHandler {
     }
 }
 
-#[cfg(feature = "alloc")]
-impl EventSink for IntsHandler {
+impl<E: EventStore, A: ArenaStore, S: StateStack, C: Buf<TagCacheEntry>> EventSink
+    for IntsSink<E, A, S, C>
+{
+    type Stack = S;
+
     fn stack(&self) -> &[State] {
         &self.stack
     }
-    fn stack_mut(&mut self) -> &mut Vec<State> {
+    fn stack_mut(&mut self) -> &mut S {
         &mut self.stack
     }
     fn alloc_arena(&mut self, len: usize) -> Result<Span, CapacityError> {
         Ok(self.alloc_arena_impl(len))
     }
     fn arena(&self) -> &[u8] {
-        &self.arena[..self.arena_pos]
+        IntsSink::arena(self)
     }
     fn arena_mut(&mut self) -> &mut [u8] {
-        let pos = self.arena_pos;
+        let pos = core::cmp::min(self.arena_pos, self.arena.capacity());
         &mut self.arena[..pos]
     }
     fn push_state(&mut self) -> Result<(), ParseError> {
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn pop_state(&mut self) {
         stack_pop(&mut self.stack);
@@ -791,7 +1082,7 @@ impl EventSink for IntsHandler {
     fn begin_doc(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::BDOC);
         if push_on_begin_doc(&self.stack) {
-            self.push_state_impl();
+            self.push_state_impl()?;
             self.enable(NodeType::DOC);
         }
         Ok(())
@@ -805,7 +1096,7 @@ impl EventSink for IntsHandler {
     }
     fn begin_doc_expl(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::BDOC | Evt::EXPL);
-        self.push_state_impl();
+        self.push_state_impl()?;
         self.enable(NodeType::DOC);
         Ok(())
     }
@@ -821,29 +1112,25 @@ impl EventSink for IntsHandler {
         self.send_flag_only(Evt::KEY | Evt::BMAP | Evt::FLOW);
         self.mark_parent_with_children();
         self.enable(NodeType::KEY | NodeType::MAP | NodeType::FLOW_SL);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_map_key_block(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::KEY | Evt::BMAP);
         self.mark_parent_with_children();
         self.enable(NodeType::KEY | NodeType::MAP | NodeType::BLOCK);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_map_val_flow(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::VAL | Evt::BMAP | Evt::FLOW);
         self.mark_parent_with_children();
         self.enable(NodeType::MAP | NodeType::FLOW_SL);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_map_val_block(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::VAL | Evt::BMAP);
         self.mark_parent_with_children();
         self.enable(NodeType::MAP | NodeType::BLOCK);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn end_map_block(&mut self) {
         stack_pop(&mut self.stack);
@@ -857,7 +1144,9 @@ impl EventSink for IntsHandler {
         } else {
             Evt::FSL
         };
-        self.evts[evt_id] |= bits.0;
+        if let Some(open) = self.evts.get_mut(evt_id) {
+            *open |= bits.0;
+        }
         self.send_flag_only(Evt::EMAP);
     }
 
@@ -865,29 +1154,25 @@ impl EventSink for IntsHandler {
         self.send_flag_only(Evt::KEY | Evt::BSEQ | Evt::FLOW);
         self.mark_parent_with_children();
         self.enable(NodeType::KEY | NodeType::SEQ | NodeType::FLOW_SL);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_seq_key_block(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::KEY | Evt::BSEQ);
         self.mark_parent_with_children();
         self.enable(NodeType::KEY | NodeType::SEQ | NodeType::BLOCK);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_seq_val_flow(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::VAL | Evt::BSEQ | Evt::FLOW);
         self.mark_parent_with_children();
         self.enable(NodeType::SEQ | NodeType::FLOW_SL);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn begin_seq_val_block(&mut self) -> Result<(), ParseError> {
         self.send_flag_only(Evt::VAL | Evt::BSEQ);
         self.mark_parent_with_children();
         self.enable(NodeType::SEQ | NodeType::BLOCK);
-        self.push_state_impl();
-        Ok(())
+        self.push_state_impl()
     }
     fn end_seq_block(&mut self) {
         stack_pop(&mut self.stack);
@@ -901,7 +1186,9 @@ impl EventSink for IntsHandler {
         } else {
             Evt::FSL
         };
-        self.evts[evt_id] |= bits.0;
+        if let Some(open) = self.evts.get_mut(evt_id) {
+            *open |= bits.0;
+        }
         self.send_flag_only(Evt::ESEQ);
     }
 
@@ -910,12 +1197,10 @@ impl EventSink for IntsHandler {
         Ok(())
     }
     fn graft_map_key_flow(&mut self) -> Result<(), ParseError> {
-        self.graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL);
-        Ok(())
+        self.graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL)
     }
     fn graft_map_key_block(&mut self) -> Result<(), ParseError> {
-        self.graft_as_map_key(Evt(0), NodeType::MAP | NodeType::BLOCK);
-        Ok(())
+        self.graft_as_map_key(Evt(0), NodeType::MAP | NodeType::BLOCK)
     }
 
     fn set_key_empty(&mut self) {
@@ -1023,29 +1308,24 @@ impl EventSink for IntsHandler {
         let resolved = match resolution {
             TagResolution::Existing(span) => span,
             TagResolution::Source(span) => span,
-            TagResolution::Owned(bytes) => {
-                let span = self.alloc_arena_impl(bytes.len());
+            resolution @ TagResolution::Owned { .. } => {
+                let len = resolution.owned_len(src);
+                let span = self.alloc_arena_impl(len);
                 let start = span.start() as usize;
-                self.arena[start..start + bytes.len()].copy_from_slice(&bytes);
+                if let Some(out) = self.arena.get_mut(start..start.saturating_add(len)) {
+                    resolution.write_owned(src, out);
+                }
                 span
             }
         };
         if cache {
-            self.tags.cache(tag, resolved);
+            self.tags.cache(tag, resolved).map_err(|err| ParseError {
+                pos,
+                msg: "could not grow tag cache",
+                capacity: Some(err),
+            })?;
         }
         Ok(resolved)
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl IntsHandler {
-    /// Number of event slots of the last parse (`required_size_events`).
-    pub fn required_size_events(&self) -> usize {
-        self.evts.len() - 1
-    }
-    /// Used arena bytes of the last parse (`required_size_arena`).
-    pub fn required_size_arena(&self) -> usize {
-        self.arena_pos
     }
 }
 
@@ -1053,36 +1333,155 @@ impl IntsHandler {
 // Tree handler
 // ---------------------------------------------------------------------------
 
-/// An owning, growable event sink which builds a root [`Tree`].
-///
-/// This is the root-destination subset of `EventHandlerTree`: node identity is
-/// stored in the parser stack, while scalar views remain source/arena offsets.
-pub struct TreeHandler {
-    tree: Tree,
-    stack: Vec<State>,
-    tags: TagState,
+/// Tree operations required by the parser's tree sink.
+#[doc(hidden)]
+pub trait HandlerTree {
+    /// Return the number of allocated nodes.
+    fn size(&self) -> u32;
+    /// Borrow a node by id.
+    fn node(&self, id: NodeId) -> &crate::Node;
+    /// Mutably borrow a node by id.
+    fn node_mut(&mut self, id: NodeId) -> &mut crate::Node;
+    /// Append and return a child of `parent`.
+    fn append_child(&mut self, parent: NodeId) -> Result<NodeId, CapacityError>;
+    /// Release a node and its descendants.
+    fn release(&mut self, id: NodeId);
+    /// Convert the root to a stream and return its id.
+    fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError>;
+    /// Add a tag directive to `doc`, returning whether storage was available.
+    fn add_directive(&mut self, handle: Span, prefix: Span, doc: NodeId) -> bool;
+    /// Borrow the used arena bytes.
+    fn arena(&self) -> &[u8];
+    /// Mutably borrow the used arena bytes.
+    fn arena_mut(&mut self) -> &mut [u8];
+    /// Allocate `len` bytes in the tree arena.
+    fn arena_alloc(&mut self, len: usize) -> Result<Span, CapacityError>;
+    /// Snapshot source newline offsets for location lookup.
+    fn prepare_locations(&mut self, src: &[u8]) -> Result<(), CapacityError>;
+    /// Clear the source location snapshot.
+    fn clear_locations(&mut self);
 }
 
+#[cfg(feature = "alloc")]
+impl HandlerTree for Tree {
+    fn size(&self) -> u32 {
+        Tree::size(self)
+    }
+    fn node(&self, id: NodeId) -> &crate::Node {
+        Tree::node(self, id)
+    }
+    fn node_mut(&mut self, id: NodeId) -> &mut crate::Node {
+        Tree::node_mut(self, id)
+    }
+    fn append_child(&mut self, parent: NodeId) -> Result<NodeId, CapacityError> {
+        Tree::append_child(self, parent)
+    }
+    fn release(&mut self, id: NodeId) {
+        Tree::release(self, id);
+    }
+    fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError> {
+        Tree::set_root_as_stream(self)
+    }
+    fn add_directive(&mut self, handle: Span, prefix: Span, doc: NodeId) -> bool {
+        Tree::add_directive(self, handle, prefix, doc)
+    }
+    fn arena(&self) -> &[u8] {
+        Tree::arena(self)
+    }
+    fn arena_mut(&mut self) -> &mut [u8] {
+        Tree::arena_mut(self)
+    }
+    fn arena_alloc(&mut self, len: usize) -> Result<Span, CapacityError> {
+        Tree::arena_alloc(self, len)
+    }
+    fn prepare_locations(&mut self, src: &[u8]) -> Result<(), CapacityError> {
+        Tree::prepare_locations(self, src)
+    }
+    fn clear_locations(&mut self) {
+        Tree::clear_locations(self);
+    }
+}
+
+impl HandlerTree for FixedTree<'_> {
+    fn size(&self) -> u32 {
+        FixedTree::size(self)
+    }
+    fn node(&self, id: NodeId) -> &crate::Node {
+        FixedTree::node(self, id)
+    }
+    fn node_mut(&mut self, id: NodeId) -> &mut crate::Node {
+        FixedTree::node_mut(self, id)
+    }
+    fn append_child(&mut self, parent: NodeId) -> Result<NodeId, CapacityError> {
+        FixedTree::append_child(self, parent)
+    }
+    fn release(&mut self, id: NodeId) {
+        FixedTree::release(self, id);
+    }
+    fn set_root_as_stream(&mut self) -> Result<NodeId, CapacityError> {
+        FixedTree::set_root_as_stream(self)
+    }
+    fn add_directive(&mut self, handle: Span, prefix: Span, doc: NodeId) -> bool {
+        FixedTree::add_directive(self, handle, prefix, doc)
+    }
+    fn arena(&self) -> &[u8] {
+        FixedTree::arena(self)
+    }
+    fn arena_mut(&mut self) -> &mut [u8] {
+        FixedTree::arena_mut(self)
+    }
+    fn arena_alloc(&mut self, len: usize) -> Result<Span, CapacityError> {
+        FixedTree::arena_alloc(self, len)
+    }
+    fn prepare_locations(&mut self, src: &[u8]) -> Result<(), CapacityError> {
+        FixedTree::prepare_locations(self, src)
+    }
+    fn clear_locations(&mut self) {
+        FixedTree::clear_locations(self);
+    }
+}
+
+/// Shared tree event sink. The public growable and fixed forms differ only in
+/// their tree, parser-stack and tag-cache storage.
+pub struct TreeSink<T, S, C> {
+    tree: T,
+    stack: S,
+    tags: TagState<C>,
+    curr_doc: NodeId,
+}
+
+/// An owning, growable event sink which builds a root [`Tree`].
+#[cfg(feature = "alloc")]
+pub type TreeHandler = TreeSink<Tree, Vec<State>, Vec<TagCacheEntry>>;
+
+#[cfg(feature = "alloc")]
 impl TreeHandler {
     /// Create a handler with the tree's default initial node capacity.
     pub fn new() -> Result<Self, CapacityError> {
-        let tree = Tree::new()?;
+        TreeHandler::from_tree(Tree::new()?)
+    }
+
+    /// Reuse an existing tree, clearing its nodes and arena while retaining
+    /// their allocations. The owned source is retained for the next parse.
+    pub fn from_tree(mut tree: Tree) -> Result<Self, CapacityError> {
+        tree.clear()?;
+        tree.clear_arena();
+        tree.clear_locations();
         let mut stack = Vec::new();
-        stack_reset_root(&mut stack);
+        stack_reset_root(&mut stack)?;
         stack[0].node_id = NodeId::ROOT;
         stack[0].flags = Flags::RUNK | Flags::RTOP;
         stack[0].evt_type = tree.node(NodeId::ROOT).ty();
-        Ok(TreeHandler {
+        Ok(TreeSink {
             tree,
             stack,
             tags: TagState::default(),
+            curr_doc: NodeId::ROOT,
         })
     }
 
-    /// Take the completed tree. Install the parsed source with
-    /// [`Tree::set_source`] when source spans need to be resolved.
-    pub fn into_tree(self) -> Tree {
-        self.tree
+    pub(crate) fn take_source(&mut self) -> Option<Vec<u8>> {
+        self.tree.take_source()
     }
 
     /// Reserve node slots from the source when the options ask for it
@@ -1094,7 +1493,44 @@ impl TreeHandler {
     ) -> Result<(), CapacityError> {
         crate::parse::estimate::reserve_from_source(&mut self.tree, src, opts)
     }
+}
 
+impl<T, S, C> TreeSink<T, S, C> {
+    /// Take the completed tree.
+    pub fn into_tree(self) -> T {
+        self.tree
+    }
+}
+
+impl<'a, 'b> TreeSink<FixedTree<'a>, FixedBuf<'b, State>, FixedBuf<'b, TagCacheEntry>> {
+    pub(crate) fn from_fixed(
+        mut tree: FixedTree<'a>,
+        states: &'b mut [State],
+        cache: &'b mut [TagCacheEntry],
+    ) -> Result<Self, CapacityError> {
+        tree.clear()?;
+        tree.clear_arena();
+        tree.clear_locations();
+        let mut stack = FixedBuf::new(states);
+        stack_reset_root(&mut stack)?;
+        stack[0].node_id = NodeId::ROOT;
+        stack[0].flags = Flags::RUNK | Flags::RTOP;
+        stack[0].evt_type = tree.node(NodeId::ROOT).ty();
+        Ok(TreeSink {
+            tree,
+            stack,
+            tags: TagState {
+                directives: [TagDirective::default(); 4],
+                num_directives: 0,
+                cache: FixedBuf::new(cache),
+                curr_doc: 0,
+            },
+            curr_doc: NodeId::ROOT,
+        })
+    }
+}
+
+impl<T: HandlerTree, S: StateStack, C> TreeSink<T, S, C> {
     #[inline(always)]
     fn curr(&mut self) -> &mut State {
         let top = self.stack.len() - 1;
@@ -1105,6 +1541,15 @@ impl TreeHandler {
         ParseError {
             pos: self.stack[self.stack.len() - 1].pos,
             msg,
+            capacity: None,
+        }
+    }
+
+    fn at_capacity(&self, err: CapacityError) -> ParseError {
+        ParseError {
+            pos: self.stack[self.stack.len() - 1].pos,
+            msg: "could not grow tree",
+            capacity: Some(err),
         }
     }
 
@@ -1121,7 +1566,12 @@ impl TreeHandler {
     }
 
     fn push_impl(&mut self) -> Result<(), ParseError> {
-        stack_push(&mut self.stack);
+        let pos = self.stack[self.stack.len() - 1].pos;
+        stack_push(&mut self.stack).map_err(|err| ParseError {
+            pos,
+            msg: "could not grow parser stack",
+            capacity: Some(err),
+        })?;
         let parent = self.stack[self.stack.len() - 2].node_id;
         match self.tree.append_child(parent) {
             Ok(id) => {
@@ -1130,9 +1580,9 @@ impl TreeHandler {
                 curr.evt_type = NodeType::NOTYPE;
                 Ok(())
             }
-            Err(_) => {
+            Err(err) => {
                 self.stack.pop();
-                Err(self.error("could not grow tree"))
+                Err(self.at_capacity(err))
             }
         }
     }
@@ -1158,7 +1608,7 @@ impl TreeHandler {
     fn set_root_as_stream(&mut self) -> Result<(), ParseError> {
         self.tree
             .set_root_as_stream()
-            .map_err(|_| self.error("could not grow tree"))?;
+            .map_err(|err| self.at_capacity(err))?;
         self.curr().node_id = NodeId::ROOT;
         self.curr().evt_type.set(NodeType::STREAM);
         Ok(())
@@ -1211,11 +1661,13 @@ impl TreeHandler {
     }
 }
 
-impl EventSink for TreeHandler {
+impl<T: HandlerTree, S: StateStack, C: Buf<TagCacheEntry>> EventSink for TreeSink<T, S, C> {
+    type Stack = S;
+
     fn stack(&self) -> &[State] {
         &self.stack
     }
-    fn stack_mut(&mut self) -> &mut Vec<State> {
+    fn stack_mut(&mut self) -> &mut S {
         &mut self.stack
     }
     fn alloc_arena(&mut self, len: usize) -> Result<Span, CapacityError> {
@@ -1252,9 +1704,11 @@ impl EventSink for TreeHandler {
             self.push_impl()?;
             self.enable(NodeType::DOC);
         }
+        self.curr_doc = self.curr().node_id;
         Ok(())
     }
     fn end_doc(&mut self) {
+        self.curr_doc = NodeId::new(self.tree.size());
         if pop_on_end_doc(&self.stack) {
             self.remove_speculative();
             self.pop_impl();
@@ -1278,9 +1732,11 @@ impl EventSink for TreeHandler {
             }
         }
         self.enable(NodeType::DOC);
+        self.curr_doc = self.curr().node_id;
         Ok(())
     }
     fn end_doc_expl(&mut self) {
+        self.curr_doc = NodeId::new(self.tree.size());
         self.remove_speculative();
         if pop_on_end_doc(&self.stack) {
             self.pop_impl();
@@ -1339,7 +1795,7 @@ impl EventSink for TreeHandler {
         let id = self
             .tree
             .append_child(parent)
-            .map_err(|_| self.error("could not grow tree"))?;
+            .map_err(|err| self.at_capacity(err))?;
         self.curr().node_id = id;
         self.curr().evt_type = NodeType::NOTYPE;
         Ok(())
@@ -1436,7 +1892,12 @@ impl EventSink for TreeHandler {
     }
     fn add_directive_yaml(&mut self, _version: Span) {}
     fn add_directive_tag(&mut self, handle: Span, prefix: Span) -> bool {
-        self.tags.add_directive(handle, prefix)
+        if !self.tags.add_directive(handle, prefix) {
+            return false;
+        }
+        let added = self.tree.add_directive(handle, prefix, self.curr_doc);
+        debug_assert!(added, "both directive tables have the same capacity");
+        added
     }
     fn resolve_tag(
         &mut self,
@@ -1448,18 +1909,24 @@ impl EventSink for TreeHandler {
         let resolved = match resolution {
             TagResolution::Existing(span) => span,
             TagResolution::Source(span) => span,
-            TagResolution::Owned(bytes) => {
-                let span = self.tree.arena_alloc(bytes.len()).map_err(|_| ParseError {
+            resolution @ TagResolution::Owned { .. } => {
+                let len = resolution.owned_len(src);
+                let span = self.tree.arena_alloc(len).map_err(|err| ParseError {
                     pos,
                     msg: "could not grow arena",
+                    capacity: Some(err),
                 })?;
                 let start = span.start() as usize;
-                self.tree.arena_mut()[start..start + bytes.len()].copy_from_slice(&bytes);
+                resolution.write_owned(src, &mut self.tree.arena_mut()[start..start + len]);
                 span
             }
         };
         if cache {
-            self.tags.cache(tag, resolved);
+            self.tags.cache(tag, resolved).map_err(|err| ParseError {
+                pos,
+                msg: "could not grow tag cache",
+                capacity: Some(err),
+            })?;
         }
         Ok(resolved)
     }
@@ -1468,7 +1935,7 @@ impl EventSink for TreeHandler {
         if enabled {
             self.tree
                 .prepare_locations(src)
-                .map_err(|_| self.error("could not allocate location table"))
+                .map_err(|err| self.at_capacity(err))
         } else {
             self.tree.clear_locations();
             Ok(())
@@ -1476,20 +1943,19 @@ impl EventSink for TreeHandler {
     }
 }
 
-#[allow(dead_code)]
-const _: usize = NPOS;
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use crate::NodeId;
-    use crate::parse::state::{Location, Sub};
+    use crate::parse::state::{Location, NPOS, Sub};
 
     #[test]
     fn push_clones_state() {
-        let mut stack = vec![State::default()];
+        let mut states = [State::default(); 2];
+        let mut stack = FixedBuf::new(&mut states);
+        Buf::push(&mut stack, State::default()).unwrap();
         stack[0].flags = Flags::RMAP | Flags::RFLOW;
         stack[0].level = 2;
         stack[0].indref = 4;
@@ -1503,7 +1969,7 @@ mod tests {
         stack[0].scalar_col = 3;
         stack[0].evt_id = 9;
 
-        stack_push(&mut stack);
+        stack_push(&mut stack).unwrap();
 
         let child = &stack[1];
         assert_eq!(child.flags, Flags::RMAP | Flags::RFLOW);
@@ -1519,11 +1985,14 @@ mod tests {
         assert!(!child.has_children);
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn graft_scalar_orders_map() {
         let mut handler = IntsHandler::new();
         handler.set_val_scalar_plain(Span::source(1, 1));
-        handler.graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL);
+        handler
+            .graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL)
+            .unwrap();
 
         let evts = handler.evts();
         assert_eq!(evts.len(), 4);
@@ -1533,12 +2002,15 @@ mod tests {
         assert_eq!(evts[3], 1);
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn graft_container_orders_map() {
         let mut handler = IntsHandler::new();
         handler.begin_seq_val_flow().unwrap();
         handler.end_seq_flow(false, NodeType::NOTYPE);
-        handler.graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL);
+        handler
+            .graft_as_map_key(Evt::FLOW, NodeType::MAP | NodeType::FLOW_SL)
+            .unwrap();
 
         let evts = handler.evts();
         assert_eq!(evts.len(), 3);
