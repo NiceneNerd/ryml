@@ -27,8 +27,3 @@ license = "MIT"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-
-# NOTE (release policy, D19): `repository`/`homepage` are intentionally left
-# unset because this repository has no remote yet. The maintainer adds the
-# remote and these fields when the repository is created; the agent never
-# creates remotes, pushes, tags or publishes.
