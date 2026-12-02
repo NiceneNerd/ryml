@@ -5,6 +5,7 @@
 //! the prefix it managed to filter by then, and only the unconsumed tail is
 //! still the original subject; finishing the scalar has to use that tail.
 
+#![cfg(feature = "alloc")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ryml::filter::{self, DquotedRest, DquotedSplit, FilterError};
