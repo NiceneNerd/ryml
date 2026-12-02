@@ -17,6 +17,18 @@ deviations** from the YAML specification:
 | BOM | Correctly handled at the start of a stream or document; ignored inside scalars (not re-quoted on emit). |
 | Duplicate mapping keys | Allowed. Uniqueness is the application's concern, enforced by post-parse walk if desired. |
 
+## Departures from the pinned reference
+
+- Double-quoted scalars that outgrow the source while filtering (`\L` and `\P`
+  after other escapes) are finished from the untouched tail of the subject
+  rather than by filtering the buffer a second time. The reference filters the
+  already-rewritten buffer again, which can reject valid documents
+  (`check failed: rsd.valid()`) or silently change the scalar, for example
+  turning `"\n\L\L"` into a space and two line separators. The port finishes
+  such scalars correctly; `crates/ryml/tests/dquoted_growth.rs` pins the
+  behaviour. Values, span origins and arena usage are unchanged wherever the
+  reference already parses the document.
+
 ## Additional parity requirements
 
 - **Parser options**: `detect_flow_ml`, `flow_ml_style` (`FLOW_ML1` default),

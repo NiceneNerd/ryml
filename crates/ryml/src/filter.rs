@@ -403,6 +403,31 @@ impl Processor for InplaceEnd<'_> {
     }
 }
 
+/// Where an in-place double-quoted filter stopped when it ran out of room.
+///
+/// `buf[..prefix]` holds the output filtered so far and `buf[tail..end]` still
+/// holds the original subject bytes. Filtering that tail and appending it to
+/// the prefix gives the same result as filtering the whole subject, which a
+/// second pass over the buffer would not: the prefix was rewritten in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DquotedRest {
+    /// Length of the filtered prefix at the start of the buffer.
+    pub prefix: usize,
+    /// Start of the untouched subject tail.
+    pub tail: usize,
+    /// End of the subject tail.
+    pub end: usize,
+}
+
+/// Why an in-place double-quoted filter did not finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DquotedSplit {
+    /// The buffer was too small; the payload says where to resume.
+    Capacity(DquotedRest),
+    /// The subject could not be filtered at all.
+    Error(FilterError),
+}
+
 /// C++ `FilterProcessorInplaceMidExtending`: in place; growth may happen
 /// anywhere, so characters can be left unfiltered when there is no slack
 /// (only double-quoted `\L`/`\P` in practice). The parser then retries into
@@ -416,6 +441,8 @@ pub(crate) struct InplaceMid<'a> {
     wpos: usize,
     maxcap: usize,
     unfiltered: bool,
+    /// Resume point of the first capacity failure, if any.
+    rest: Option<DquotedRest>,
 }
 
 impl<'a> InplaceMid<'a> {
@@ -429,6 +456,7 @@ impl<'a> InplaceMid<'a> {
             wpos: 0,
             maxcap: len,
             unfiltered: false,
+            rest: None,
         }
     }
 
@@ -442,6 +470,22 @@ impl<'a> InplaceMid<'a> {
                 required: self.maxcap,
             })
         }
+    }
+
+    /// Stop writing, keeping the resume point of the first failure. Only that
+    /// one describes a usable split: later failures have the write position
+    /// ahead of the read position, so the prefix is no longer just output.
+    #[cold]
+    #[inline(never)]
+    fn stop(&mut self) {
+        if self.rest.is_none() {
+            self.rest = Some(DquotedRest {
+                prefix: self.wpos,
+                tail: self.rpos,
+                end: self.len,
+            });
+        }
+        self.unfiltered = true;
     }
 }
 
@@ -489,7 +533,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf[self.wpos] = c;
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.wpos += 1;
         self.maxcap = self.maxcap.max(self.wpos);
@@ -500,7 +544,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf[self.wpos..self.wpos + num].fill(c);
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.wpos += num;
         self.maxcap = self.maxcap.max(self.wpos);
@@ -518,7 +562,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf[self.wpos] = c;
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.rpos += 1;
         self.wpos += 1;
@@ -532,7 +576,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf.copy_within(self.rpos..self.rpos + num, self.wpos);
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.rpos += num;
         self.wpos += num;
@@ -544,7 +588,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf[self.wpos] = c;
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.rpos += 2;
         self.wpos += 1;
@@ -559,7 +603,7 @@ impl Processor for InplaceMid<'_> {
                 self.buf[self.wpos..wpos_next].copy_from_slice(s);
             }
         } else {
-            self.unfiltered = true;
+            self.stop();
         }
         self.rpos = rpos_next;
         self.wpos = wpos_next;
@@ -589,11 +633,11 @@ impl Processor for InplaceMid<'_> {
                         self.rpos = wpos_next; // wpos, not rpos
                     } else {
                         self.rpos = rpos_next;
-                        self.unfiltered = true;
+                        self.stop();
                     }
                 } else {
+                    self.stop();
                     self.rpos = rpos_next;
-                    self.unfiltered = true;
                 }
                 self.wpos = wpos_next;
                 // Extend the subject up to capacity.
@@ -601,7 +645,7 @@ impl Processor for InplaceMid<'_> {
                 self.maxcap = self.maxcap.max(self.wpos);
             } else {
                 let required_size = wpos_next + (self.len - rpos_next);
-                self.unfiltered = true;
+                self.stop();
                 self.maxcap = self.maxcap.max(required_size);
                 self.wpos = wpos_next;
                 self.rpos = rpos_next;
@@ -1323,6 +1367,30 @@ pub fn filter_dquoted_inplace(
     let mut p = InplaceMid::new(buf, len, cap);
     filter_dquoted_impl(&mut p)?;
     p.finish()
+}
+
+/// Filter in place like [`filter_dquoted_inplace`], additionally reporting
+/// where to resume when the subject outgrows the buffer.
+///
+/// The in-place pass rewrites the subject as it filters, so a second pass over
+/// the buffer would decode the already-filtered prefix again. On
+/// [`DquotedSplit::Capacity`] the buffer instead holds a filtered prefix and
+/// the untouched subject tail, which together finish the scalar.
+pub fn filter_dquoted_split(buf: &mut [u8], len: usize, cap: usize) -> Result<usize, DquotedSplit> {
+    check_inplace_range(buf.len(), len, cap).map_err(DquotedSplit::Error)?;
+    let mut p = InplaceMid::new(buf, len, cap);
+    if let Err(err) = filter_dquoted_impl(&mut p) {
+        return Err(DquotedSplit::Error(err));
+    }
+    match p.finish() {
+        Ok(w) => Ok(w),
+        Err(err) => match p.rest {
+            Some(rest) => Err(DquotedSplit::Capacity(rest)),
+            // Reaching capacity always records a resume point; without one
+            // the rewritten buffer cannot be filtered a second time.
+            None => Err(DquotedSplit::Error(err)),
+        },
+    }
 }
 
 entry_points!(filter_block_folded, filter_block_folded_inplace, filter_block_folded_impl, indentation: usize, chomp: Chomp);

@@ -1595,30 +1595,47 @@ impl<'a, H: EventSink> Parser<'a, H> {
 
     fn filter_scalar_dquot(&mut self, s: Sub) -> Result<Span, ParseError> {
         let buf = &mut self.src[s.off..s.off + s.len];
-        match filter::filter_dquoted_inplace(buf, s.len, s.len) {
-            Ok(w) => Ok(Span::source(s.off as u32, w as u32)),
-            Err(FilterError::Capacity { required }) => {
-                let len = required;
-                let dst = self.handler.alloc_arena(len).map_err(|e: CapacityError| {
-                    let mut err = self.err("arena capacity exceeded");
-                    err.capacity = Some(e);
-                    err
-                })?;
-                let start = dst.start() as usize;
-                let out = {
-                    let arena = self.handler.arena_mut();
-                    let src = &self.src;
-                    let subject = &src[s.off..s.off + s.len];
-                    match arena.get_mut(start..start.saturating_add(len)) {
-                        Some(out) => filter::filter_dquoted(subject, out),
-                        None => return Ok(Span::arena(dst.start(), len as u32)),
-                    }
-                };
-                match out {
-                    Ok(w) => Ok(Span::arena(dst.start(), w as u32)),
-                    Err(_) => Err(self.err("dquoted scalar filter failed")),
-                }
+        let rest = match filter::filter_dquoted_split(buf, s.len, s.len) {
+            Ok(w) => return Ok(Span::source(s.off as u32, w as u32)),
+            Err(filter::DquotedSplit::Error(_)) => {
+                return Err(self.err("dquoted scalar filter failed"));
             }
+            Err(filter::DquotedSplit::Capacity(rest)) => rest,
+        };
+        // The in-place pass rewrote the prefix it managed to filter, so only
+        // the tail is still the original subject. Size the arena from that
+        // tail and put the filtered prefix ahead of it.
+        let tail_len = {
+            let tail = &self.src[s.off + rest.tail..s.off + rest.end];
+            match filter::filter_dquoted(tail, &mut []) {
+                Ok(w) => w,
+                Err(FilterError::Capacity { required }) => required,
+                Err(_) => return Err(self.err("dquoted scalar filter failed")),
+            }
+        };
+        let len = rest.prefix + tail_len;
+        let dst = self.handler.alloc_arena(len).map_err(|e: CapacityError| {
+            let mut err = self.err("arena capacity exceeded");
+            err.capacity = Some(e);
+            err
+        })?;
+        let start = dst.start() as usize;
+        let out = {
+            let arena = self.handler.arena_mut();
+            let src = &self.src;
+            match arena.get_mut(start..start.saturating_add(len)) {
+                Some(out) => {
+                    out[..rest.prefix].copy_from_slice(&src[s.off..s.off + rest.prefix]);
+                    filter::filter_dquoted(
+                        &src[s.off + rest.tail..s.off + rest.end],
+                        &mut out[rest.prefix..],
+                    )
+                }
+                None => return Ok(Span::arena(dst.start(), len as u32)),
+            }
+        };
+        match out {
+            Ok(w) => Ok(Span::arena(dst.start(), (rest.prefix + w) as u32)),
             Err(_) => Err(self.err("dquoted scalar filter failed")),
         }
     }
