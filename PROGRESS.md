@@ -6,7 +6,7 @@ in-repo rules the agent must follow are `AI_GUIDELINES.md`.
 
 ## Identity
 
-- Core crate: `ryml` v0.4.1 (supersedes the 0.3.x FFI-bindings crate of the same
+- Core crate: `ryml` v0.4.2 (supersedes the 0.3.x FFI-bindings crate of the same
   name; `^0.3` dependents are unaffected). Edition 2024, MSRV 1.85.
 - C++ oracle: `ext/rapidyaml` submodule pinned at
   `9eb7ceb2af8211207ec9e93343e087586946f36f` (rapidyaml 0.16.0 baseline).
