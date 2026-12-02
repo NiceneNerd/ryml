@@ -94,6 +94,22 @@ impl VecBytes {
     pub(crate) fn new() -> Self {
         VecBytes { buf: Vec::new() }
     }
+
+    fn reserve(&mut self, n: usize) -> Result<Range<usize>, CapacityError> {
+        let start = self.buf.len();
+        let required = start
+            .checked_add(n)
+            .ok_or_else(|| CapacityError::arena(usize::MAX))?;
+        if required > self.buf.capacity() {
+            // C++ _grow_arena(): max(required, 2 * capacity, 256).
+            let doubled = self.buf.capacity().saturating_mul(2);
+            let next = required.max(doubled).max(ARENA_CAP_START);
+            self.buf
+                .try_reserve(next - start)
+                .map_err(|_| CapacityError::arena(next))?;
+        }
+        Ok(start..required)
+    }
 }
 
 impl ByteStore for VecBytes {
@@ -114,20 +130,15 @@ impl ByteStore for VecBytes {
     }
 
     fn alloc(&mut self, n: usize) -> Result<Range<usize>, CapacityError> {
-        let start = self.buf.len();
-        let required = start
-            .checked_add(n)
-            .ok_or_else(|| CapacityError::arena(usize::MAX))?;
-        if required > self.buf.capacity() {
-            // C++ _grow_arena(): max(required, 2 * capacity, 256).
-            let doubled = self.buf.capacity().saturating_mul(2);
-            let next = required.max(doubled).max(ARENA_CAP_START);
-            self.buf
-                .try_reserve(next - start)
-                .map_err(|_| CapacityError::arena(next))?;
-        }
-        self.buf.resize(required, 0);
-        Ok(start..required)
+        let range = self.reserve(n)?;
+        self.buf.resize(range.end, 0);
+        Ok(range)
+    }
+
+    fn copy(&mut self, bytes: &[u8]) -> Result<Range<usize>, CapacityError> {
+        let range = self.reserve(bytes.len())?;
+        self.buf.extend_from_slice(bytes);
+        Ok(range)
     }
 
     fn clear(&mut self) {
@@ -184,6 +195,14 @@ mod tests {
         assert_eq!(store.len(), 0);
         let range = store.alloc(4).unwrap();
         assert_eq!(range, 0..4);
+    }
+
+    #[test]
+    fn arena_copy_appends() {
+        let mut store = VecBytes::new();
+        assert_eq!(store.copy(b"abc").unwrap(), 0..3);
+        assert_eq!(store.copy(b"def").unwrap(), 3..6);
+        assert_eq!(store.as_slice(), b"abcdef");
     }
 
     #[test]

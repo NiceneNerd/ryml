@@ -829,10 +829,19 @@ impl<N: NodeStore, B: ByteStore> TreeCore<N, B> {
     /// Copy `bytes` into the arena and return their span (C++
     /// `serialize_to_arena` feeding `Tree::set_val`/`set_key`/...).
     pub(crate) fn arena_copy(&mut self, bytes: &[u8]) -> Result<Span, CapacityError> {
-        let span = self.arena_alloc(bytes.len())?;
-        let start = span.start() as usize;
-        self.arena.as_mut_slice()[start..start + bytes.len()].copy_from_slice(bytes);
-        Ok(span)
+        let start = self.arena.len();
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or_else(|| CapacityError::arena(usize::MAX))?;
+        if end > u32::MAX as usize {
+            return Err(CapacityError::arena(end));
+        }
+        let range = self.arena.copy(bytes)?;
+        debug_assert_eq!(range.start, start);
+        debug_assert_eq!(range.end, end);
+        let start = u32::try_from(range.start).map_err(|_| CapacityError::arena(end))?;
+        let len = u32::try_from(range.len()).map_err(|_| CapacityError::arena(end))?;
+        Ok(Span::arena(start, len))
     }
 
     /// Resolve a span against an optional source buffer and this arena.

@@ -2372,6 +2372,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
         // finish the current line
         let spec_len = s.len;
         self.line_progressed(spec_len);
+        let block_end = *self.cur();
         self.line_ended();
         self.scan_line();
 
@@ -2396,8 +2397,9 @@ impl<'a, H: EventSink> Parser<'a, H> {
                 // stop when the line is deindented and not empty
                 if lc.indentation < indentation && !lc.rem.trim(self.src, " \t").is_empty() {
                     if raw_len == 0 {
-                        // was empty, undo next line
-                        self.line_ended_undo();
+                        // The lookahead belongs to the next line; restore the
+                        // end of the block indicator rather than undoing it.
+                        *self.curr() = block_end;
                     }
                     break;
                 } else if indentation == 0 && self.is_doc_token(lc.rem) {
@@ -2413,7 +2415,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
                     if lc.indentation == 0 && self.is_doc_token(lc.rem) {
                         // stop: doc token before any content
                         if raw_len == 0 {
-                            self.line_ended_undo();
+                            *self.curr() = block_end;
                         }
                         break;
                     }
@@ -2421,7 +2423,7 @@ impl<'a, H: EventSink> Parser<'a, H> {
                         if lc.indentation < indref {
                             // block terminated
                             if raw_len == 0 {
-                                self.line_ended_undo();
+                                *self.curr() = block_end;
                             }
                             break;
                         } else if lc.indentation == self.cur().indref

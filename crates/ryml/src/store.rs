@@ -62,6 +62,13 @@ pub(crate) trait ByteStore {
     /// backends.
     fn alloc(&mut self, n: usize) -> Result<Range<usize>, CapacityError>;
 
+    /// Append copied bytes and return their range within the store.
+    fn copy(&mut self, bytes: &[u8]) -> Result<Range<usize>, CapacityError> {
+        let range = self.alloc(bytes.len())?;
+        self.as_mut_slice()[range.clone()].copy_from_slice(bytes);
+        Ok(range)
+    }
+
     /// Reset to empty, keeping the allocation.
     fn clear(&mut self);
 }

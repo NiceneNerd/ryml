@@ -364,6 +364,14 @@ fn reuse_matches_fresh_corpus() {
 }
 
 #[test]
+fn folded_position_regression() {
+    // This malformed input may be rejected, but it must not underflow the
+    // parser's source position while unwinding an empty folded block.
+    let input = include_bytes!("folded-position-regression.bin");
+    let _ = parse::parse_tree(input);
+}
+
+#[test]
 fn estimate_ignores_small() {
     let src = many_entries(1000);
     let tree = parse::parse_tree(&src).unwrap();

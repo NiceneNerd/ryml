@@ -6,7 +6,7 @@ in-repo rules the agent must follow are `AI_GUIDELINES.md`.
 
 ## Identity
 
-- Core crate: `ryml` v0.4.0 (supersedes the 0.3.x FFI-bindings crate of the same
+- Core crate: `ryml` v0.4.1 (supersedes the 0.3.x FFI-bindings crate of the same
   name; `^0.3` dependents are unaffected). Edition 2024, MSRV 1.85.
 - C++ oracle: `ext/rapidyaml` submodule pinned at
   `9eb7ceb2af8211207ec9e93343e087586946f36f` (rapidyaml 0.16.0 baseline).
@@ -27,8 +27,8 @@ old crate.
 | Item | State |
 |---|---|
 | Phase | **Phase 7 — performance convergence and release: COMPLETE** |
-| Last passing gate | `cargo run -p gate --release -- phase-7` — green **after final parser convergence**: all feature, differential, embedded, fuzz-smoke, package and documentation checks PASS. The second tree-checkpoint attempt passed all six variants (overall geomean 1.0005, limit 1.0526); the final standalone checkpoint passed all 12 pairs at 0.9566. Digests always match. `gate: OK`. |
-| Next | Release-ready; no implementation or performance gates remain open. The maintainer performs any crates.io release (D19). |
+| Last passing gate | `cargo run -p gate --release -- phase-7` — green for v0.4.1: all feature, differential, embedded, fuzz-smoke, package and documentation checks PASS. All six tree-checkpoint variants passed (overall geomean 1.0136, limit 1.0526). `gate: OK`. |
+| Next | Review and release v0.4.1. The maintainer performs any push or crates.io release (D19). |
 | D21 public tree mutators | **COMPLETE** — `set_key`/`set_val`, tag/anchor/ref setters, `rem_*`, `change_type`, `set_type_flags`/`rem_type_flags`, the three style setters, `to_map`/`to_seq`/`to_val`/`to_keyval`, plus `len`/`is_empty`/`arena_len` aliases, on both `Tree` and `FixedTree`. Arena-copying setters are fallible (`Result<_, CapacityError>`); oracle mode `tree-build <build|retag>` and the `build_vs_live_oracle` differential match the C++ oracle byte-for-byte. |
 | Slice-2 checkpoint (§9.3) | **PASS** — paired per-parse medians from fresh child processes, 9 samples of ~4 MiB per corpus (pinned-CPU re-run): plain-block Rust/C++ ≈ 0.90, JSON-shaped ≈ 0.58-0.75, two-case geomean ≈ 0.79-0.82 (limits: 1.10 per case, 1.0526 geomean). Digests match the oracle on both corpora. |
 | Tree checkpoint (§9.2) | **PASS** — all six fresh/reserve/reuse/emit variants, 9 paired samples per case; overall geomean 0.9566, worst paired case 1.0352 (`emit-fixed/json-shaped`). See `benches/results/tree.linux.E5-1620v3.2026-11-28.md`. |
